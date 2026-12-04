@@ -45,3 +45,4 @@ Thumbs.db
 # Local scratch
 .nightly*
 *.tex.log
+.venv/
