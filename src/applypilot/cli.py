@@ -88,6 +88,11 @@ def run(
     workers: int = typer.Option(1, "--workers", "-w", help="Parallel threads for discovery/enrichment stages."),
     stream: bool = typer.Option(False, "--stream", help="Run stages concurrently (streaming mode)."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview stages without executing."),
+    only: Optional[list[str]] = typer.Option(
+        None,
+        "--only",
+        help="Limit discover stage to specific sources (comma-separated or repeatable): jobspy, workday, smartextract, alerts.",
+    ),
     validation: str = typer.Option(
         "normal",
         "--validation",
@@ -102,9 +107,16 @@ def run(
     """Run pipeline stages: discover, enrich, score, tailor, cover, pdf."""
     _bootstrap()
 
-    from applypilot.pipeline import run_pipeline
+    from applypilot.pipeline import parse_discover_only, run_pipeline
 
     stage_list = stages if stages else ["all"]
+
+    # Validate --only before running
+    try:
+        discover_only = parse_discover_only(only)
+    except ValueError as exc:
+        console.print(f"[red]Invalid --only value:[/red] {exc}")
+        raise typer.Exit(code=1)
 
     # Validate stage names
     for s in stage_list:
@@ -137,6 +149,7 @@ def run(
         stream=stream,
         workers=workers,
         validation_mode=validation,
+        discover_only=discover_only,
     )
 
     if result.get("errors"):

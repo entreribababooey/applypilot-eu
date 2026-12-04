@@ -34,6 +34,39 @@ console = Console()
 
 STAGE_ORDER = ("discover", "enrich", "score", "tailor", "cover", "pdf")
 
+DISCOVER_SOURCES = ("jobspy", "alerts", "workday", "smartextract")
+
+
+def parse_discover_only(values: list[str] | str | None) -> list[str] | None:
+    """Parse and validate `--only` source filters for the discover stage.
+
+    Accepts comma-separated strings and/or lists (e.g. "jobspy,smartextract"
+    or ["jobspy", "smartextract"]). Returns None when omitted (run all), or
+    a deduplicated list of validated source names in canonical order.
+    """
+    if values is None:
+        return None
+    raw_items = [values] if isinstance(values, str) else list(values)
+    selected: list[str] = []
+    for item in raw_items:
+        for part in str(item).split(","):
+            name = part.strip().lower()
+            if not name:
+                continue
+            if name not in DISCOVER_SOURCES:
+                raise ValueError(
+                    f"Unknown discover source: '{name}'. "
+                    f"Valid choices: {', '.join(DISCOVER_SOURCES)}"
+                )
+            if name not in selected:
+                selected.append(name)
+    if not selected:
+        raise ValueError(
+            f"--only requires at least one source. "
+            f"Valid choices: {', '.join(DISCOVER_SOURCES)}"
+        )
+    return [s for s in DISCOVER_SOURCES if s in selected]
+
 STAGE_META: dict[str, dict] = {
     "discover": {"desc": "Job discovery (JobSpy + Workday + smart extract)"},
     "enrich":   {"desc": "Detail enrichment (full descriptions + apply URLs)"},
@@ -59,54 +92,59 @@ _UPSTREAM: dict[str, str | None] = {
 # Individual stage runners
 # ---------------------------------------------------------------------------
 
-def _run_discover(workers: int = 1) -> dict:
-    """Stage: Job discovery — JobSpy, Workday, and smart-extract scrapers."""
-    stats: dict = {"jobspy": None, "workday": None, "smartextract": None}
+def _run_discover(workers: int = 1, only: list[str] | None = None) -> dict:
+    """Stage: Job discovery — JobSpy, alerts, Workday, and smart-extract scrapers."""
+    active = set(parse_discover_only(only) or DISCOVER_SOURCES)
+    stats: dict = {src: "skipped" for src in DISCOVER_SOURCES}
 
     # JobSpy
-    console.print("  [cyan]JobSpy full crawl...[/cyan]")
-    try:
-        from applypilot.discovery.jobspy import run_discovery
-        run_discovery()
-        stats["jobspy"] = "ok"
-    except Exception as e:
-        log.error("JobSpy crawl failed: %s", e)
-        console.print(f"  [red]JobSpy error:[/red] {e}")
-        stats["jobspy"] = f"error: {e}"
+    if "jobspy" in active:
+        console.print("  [cyan]JobSpy full crawl...[/cyan]")
+        try:
+            from applypilot.discovery.jobspy import run_discovery
+            run_discovery()
+            stats["jobspy"] = "ok"
+        except Exception as e:
+            log.error("JobSpy crawl failed: %s", e)
+            console.print(f"  [red]JobSpy error:[/red] {e}")
+            stats["jobspy"] = f"error: {e}"
 
     # Job-alert emails (HelloWork cannot be crawled; its alerts can be read)
-    console.print("  [cyan]Job-alert emails...[/cyan]")
-    try:
-        from applypilot.discovery.alerts import ingest_alerts
-        a = ingest_alerts()
-        console.print(f"  Job alerts: {a['emails']} emails, {a['new']} new postings")
-        stats["alerts"] = "ok"
-    except Exception as e:
-        log.error("Job-alert emails failed: %s", e)
-        console.print(f"  [red]Job-alert emails error:[/red] {e}")
-        stats["alerts"] = f"error: {e}"
+    if "alerts" in active:
+        console.print("  [cyan]Job-alert emails...[/cyan]")
+        try:
+            from applypilot.discovery.alerts import ingest_alerts
+            a = ingest_alerts()
+            console.print(f"  Job alerts: {a['emails']} emails, {a['new']} new postings")
+            stats["alerts"] = "ok"
+        except Exception as e:
+            log.error("Job-alert emails failed: %s", e)
+            console.print(f"  [red]Job-alert emails error:[/red] {e}")
+            stats["alerts"] = f"error: {e}"
 
     # Workday corporate scraper
-    console.print("  [cyan]Workday corporate scraper...[/cyan]")
-    try:
-        from applypilot.discovery.workday import run_workday_discovery
-        run_workday_discovery(workers=workers)
-        stats["workday"] = "ok"
-    except Exception as e:
-        log.error("Workday scraper failed: %s", e)
-        console.print(f"  [red]Workday error:[/red] {e}")
-        stats["workday"] = f"error: {e}"
+    if "workday" in active:
+        console.print("  [cyan]Workday corporate scraper...[/cyan]")
+        try:
+            from applypilot.discovery.workday import run_workday_discovery
+            run_workday_discovery(workers=workers)
+            stats["workday"] = "ok"
+        except Exception as e:
+            log.error("Workday scraper failed: %s", e)
+            console.print(f"  [red]Workday error:[/red] {e}")
+            stats["workday"] = f"error: {e}"
 
     # Smart extract
-    console.print("  [cyan]Smart extract (AI-powered scraping)...[/cyan]")
-    try:
-        from applypilot.discovery.smartextract import run_smart_extract
-        run_smart_extract(workers=workers)
-        stats["smartextract"] = "ok"
-    except Exception as e:
-        log.error("Smart extract failed: %s", e)
-        console.print(f"  [red]Smart extract error:[/red] {e}")
-        stats["smartextract"] = f"error: {e}"
+    if "smartextract" in active:
+        console.print("  [cyan]Smart extract (AI-powered scraping)...[/cyan]")
+        try:
+            from applypilot.discovery.smartextract import run_smart_extract
+            run_smart_extract(workers=workers)
+            stats["smartextract"] = "ok"
+        except Exception as e:
+            log.error("Smart extract failed: %s", e)
+            console.print(f"  [red]Smart extract error:[/red] {e}")
+            stats["smartextract"] = f"error: {e}"
 
     return stats
 
@@ -294,6 +332,7 @@ def _run_stage_streaming(
     min_score: int = 7,
     workers: int = 1,
     validation_mode: str = "normal",
+    discover_only: list[str] | None = None,
 ) -> None:
     """Run a single stage in streaming mode: loop until upstream done + no work.
 
@@ -308,6 +347,8 @@ def _run_stage_streaming(
         kwargs["validation_mode"] = validation_mode
     if stage in ("discover", "enrich"):
         kwargs["workers"] = workers
+    if stage == "discover" and discover_only is not None:
+        kwargs["only"] = discover_only
 
     upstream = _UPSTREAM[stage]
 
@@ -367,7 +408,8 @@ def _run_stage_streaming(
 # ---------------------------------------------------------------------------
 
 def _run_sequential(ordered: list[str], min_score: int, workers: int = 1,
-                    validation_mode: str = "normal") -> dict:
+                    validation_mode: str = "normal",
+                    discover_only: list[str] | None = None) -> dict:
     """Execute stages one at a time (original behavior)."""
     results: list[dict] = []
     errors: dict[str, str] = {}
@@ -390,6 +432,8 @@ def _run_sequential(ordered: list[str], min_score: int, workers: int = 1,
                 kwargs["validation_mode"] = validation_mode
             if name in ("discover", "enrich"):
                 kwargs["workers"] = workers
+            if name == "discover" and discover_only is not None:
+                kwargs["only"] = discover_only
             result = runner(**kwargs)
             elapsed = time.time() - t0
 
@@ -421,7 +465,8 @@ def _run_sequential(ordered: list[str], min_score: int, workers: int = 1,
 
 
 def _run_streaming(ordered: list[str], min_score: int, workers: int = 1,
-                   validation_mode: str = "normal") -> dict:
+                   validation_mode: str = "normal",
+                   discover_only: list[str] | None = None) -> dict:
     """Execute stages concurrently with DB as conveyor belt."""
     tracker = _StageTracker()
     stop_event = threading.Event()
@@ -443,7 +488,7 @@ def _run_streaming(ordered: list[str], min_score: int, workers: int = 1,
         start_times[name] = time.time()
         t = threading.Thread(
             target=_run_stage_streaming,
-            args=(name, tracker, stop_event, min_score, workers, validation_mode),
+            args=(name, tracker, stop_event, min_score, workers, validation_mode, discover_only),
             name=f"stage-{name}",
             daemon=True,
         )
@@ -491,6 +536,7 @@ def run_pipeline(
     stream: bool = False,
     workers: int = 1,
     validation_mode: str = "normal",
+    discover_only: list[str] | None = None,
 ) -> dict:
     """Run pipeline stages.
 
@@ -500,10 +546,14 @@ def run_pipeline(
         dry_run: If True, preview stages without executing.
         stream: If True, run stages concurrently (streaming mode).
         workers: Number of parallel threads for discovery/enrichment stages.
+        discover_only: Optional list of discover sources to run (subset of DISCOVER_SOURCES).
 
     Returns:
         Dict with keys: stages (list of result dicts), errors (dict), elapsed (float).
     """
+    # Validate --only before touching DB
+    parsed_only = parse_discover_only(discover_only)
+
     # Bootstrap
     load_env()
     ensure_dirs()
@@ -525,6 +575,8 @@ def run_pipeline(
     console.print(f"  Workers:    {workers}")
     console.print(f"  Validation: {validation_mode}")
     console.print(f"  Stages:     {' -> '.join(ordered)}")
+    if parsed_only is not None and "discover" in ordered:
+        console.print(f"  Discover:   {', '.join(parsed_only)}")
 
     # Pre-run stats
     pre_stats = get_stats()
@@ -534,17 +586,22 @@ def run_pipeline(
         console.print(f"\n  [yellow]DRY RUN[/yellow] — would execute ({mode}):")
         for name in ordered:
             meta = STAGE_META[name]
-            console.print(f"    {name:<12s}  {meta['desc']}")
+            desc = meta["desc"]
+            if name == "discover" and parsed_only is not None:
+                desc = f"Job discovery (only: {', '.join(parsed_only)})"
+            console.print(f"    {name:<12s}  {desc}")
         console.print(f"\n  No changes made.")
         return {"stages": [], "errors": {}, "elapsed": 0.0}
 
     # Execute
     if stream:
         result = _run_streaming(ordered, min_score, workers=workers,
-                                validation_mode=validation_mode)
+                                validation_mode=validation_mode,
+                                discover_only=parsed_only)
     else:
         result = _run_sequential(ordered, min_score, workers=workers,
-                                 validation_mode=validation_mode)
+                                 validation_mode=validation_mode,
+                                 discover_only=parsed_only)
 
     # Summary table
     console.print(f"\n{'=' * 70}")

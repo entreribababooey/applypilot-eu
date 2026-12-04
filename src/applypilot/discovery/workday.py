@@ -34,8 +34,8 @@ def load_employers() -> dict:
     if not path.exists():
         log.warning("employers.yaml not found at %s", path)
         return {}
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    return data.get("employers", {})
+    data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return data.get("employers") or {}
 
 
 # -- Location filtering from search config -----------------------------------
@@ -473,7 +473,7 @@ def run_workday_discovery(employers: dict | None = None, workers: int = 1) -> di
         employers = load_employers()
 
     if not employers:
-        log.warning("No employers configured. Create config/employers.yaml.")
+        log.info("No Workday employers configured in employers.yaml; skipping Workday discovery.")
         return {"found": 0, "new": 0, "existing": 0, "queries": 0}
 
     search_cfg = config.load_search_config()
