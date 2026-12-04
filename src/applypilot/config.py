@@ -19,6 +19,8 @@ ENV_PATH = APP_DIR / "api_keys.env"
 # Generated output
 TAILORED_DIR = APP_DIR / "tailored_resumes"
 COVER_LETTER_DIR = APP_DIR / "cover_letters"
+REVIEW_DIR = APP_DIR / "reviews"
+EMAIL_DRAFT_DIR = APP_DIR / "email_drafts"
 LOG_DIR = APP_DIR / "logs"
 
 # Chrome worker isolation
@@ -87,7 +89,10 @@ def get_chrome_user_data() -> Path:
 
 def ensure_dirs():
     """Create all required directories."""
-    for d in [APP_DIR, TAILORED_DIR, COVER_LETTER_DIR, LOG_DIR, CHROME_WORKER_DIR, APPLY_WORKER_DIR]:
+    for d in [
+        APP_DIR, TAILORED_DIR, COVER_LETTER_DIR, REVIEW_DIR, EMAIL_DRAFT_DIR,
+        LOG_DIR, CHROME_WORKER_DIR, APPLY_WORKER_DIR,
+    ]:
         d.mkdir(parents=True, exist_ok=True)
 
 
@@ -293,3 +298,7 @@ def run_setting(key: str, default: str = "") -> str:
 
 def headless_setting() -> bool:
     return run_setting("HEADLESS", "0").lower() in ("1", "true", "yes")
+
+
+def apply_model_setting() -> str:
+    return run_setting("APPLY_MODEL", "sonnet").strip() or "sonnet"

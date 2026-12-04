@@ -148,10 +148,11 @@ def apply(
     limit: Optional[int] = typer.Option(None, "--limit", "-l", help="Max applications to submit."),
     workers: int = typer.Option(1, "--workers", "-w", help="Number of parallel browser workers."),
     min_score: int = typer.Option(7, "--min-score", help="Minimum fit score for job selection."),
-    model: str = typer.Option("haiku", "--model", "-m", help="Claude model name."),
+    model: Optional[str] = typer.Option(None, "--model", "-m", help="Claude model name. Default: APPLY_MODEL in run_settings.env, else sonnet."),
     continuous: bool = typer.Option(False, "--continuous", "-c", help="Run forever, polling for new jobs."),
     dry_run: bool = typer.Option(False, "--dry-run", help="Preview actions without submitting."),
-    headless: Optional[bool] = typer.Option(None, "--headless/--no-headless", help="Browser without a window. Default: follow HEADLESS in run_settings.env (live)."),
+    auto_submit: bool = typer.Option(False, "--auto-submit", help="Disable review mode and allow automatic final submission (default: review mode ON)."),
+    headless: Optional[bool] = typer.Option(None, "--headless/--no-headless", help="Browser without a window. Default: visible in review mode, else HEADLESS in run_settings.env."),
     url: Optional[str] = typer.Option(None, "--url", help="Apply to a specific job URL."),
     gen: bool = typer.Option(False, "--gen", help="Generate prompt file for manual debugging instead of running."),
     mark_applied: Optional[str] = typer.Option(None, "--mark-applied", help="Manually mark a job URL as applied."),
@@ -159,11 +160,13 @@ def apply(
     fail_reason: Optional[str] = typer.Option(None, "--fail-reason", help="Reason for --mark-failed."),
     reset_failed: bool = typer.Option(False, "--reset-failed", help="Reset all failed jobs for retry."),
 ) -> None:
-    """Launch auto-apply to submit job applications."""
+    """Launch apply pipeline (review mode ON by default: pauses before Submit)."""
     _bootstrap()
 
-    from applypilot.config import check_tier, PROFILE_PATH as _profile_path
+    from applypilot.config import check_tier, PROFILE_PATH as _profile_path, apply_model_setting
     from applypilot.database import get_connection
+
+    effective_model = model or apply_model_setting()
 
     # --- Utility modes (no Chrome/Claude needed) ---
 
@@ -211,23 +214,32 @@ def apply(
             )
             raise typer.Exit(code=1)
 
+    review_mode = not auto_submit
+
     if gen:
-        from applypilot.apply.launcher import gen_prompt, BASE_CDP_PORT
+        from applypilot.apply.launcher import (
+            gen_prompt,
+            build_allowed_tools,
+            gmail_available,
+        )
         target = url or ""
         if not target:
             console.print("[red]--gen requires --url to specify which job.[/red]")
             raise typer.Exit(code=1)
-        prompt_file = gen_prompt(target, min_score=min_score, model=model)
+        prompt_file = gen_prompt(
+            target, min_score=min_score, model=effective_model, review_mode=review_mode
+        )
         if not prompt_file:
             console.print("[red]No matching job found for that URL.[/red]")
             raise typer.Exit(code=1)
         mcp_path = _profile_path.parent / ".mcp-apply-0.json"
+        allowed = ",".join(build_allowed_tools(include_gmail=gmail_available(), include_applypilot=True))
         console.print(f"[green]Wrote prompt to:[/green] {prompt_file}")
         console.print(f"\n[bold]Run manually:[/bold]")
         console.print(
-            f"  claude --model {model} -p "
+            f"  claude --model {effective_model} -p "
             f"--mcp-config {mcp_path} "
-            f"--permission-mode bypassPermissions < {prompt_file}"
+            f'--allowedTools "{allowed}" < {prompt_file}'
         )
         return
 
@@ -235,11 +247,12 @@ def apply(
 
     effective_limit = limit if limit is not None else (0 if continuous else 1)
 
-    console.print("\n[bold blue]Launching Auto-Apply[/bold blue]")
+    console.print("\n[bold blue]Launching Apply Pipeline[/bold blue]")
+    console.print(f"  Mode:     {'review (stop before Submit)' if review_mode else 'auto-submit'}")
     console.print(f"  Limit:    {'unlimited' if continuous else effective_limit}")
     console.print(f"  Workers:  {workers}")
-    console.print(f"  Model:    {model}")
-    console.print(f"  Headless: {'from run_settings.env (live)' if headless is None else headless}")
+    console.print(f"  Model:    {effective_model}")
+    console.print(f"  Headless: {'visible (review mode)' if (headless is None and review_mode and not dry_run) else ('from run_settings.env (live)' if headless is None else headless)}")
     console.print(f"  Dry run:  {dry_run}")
     if url:
         console.print(f"  Target:   {url}")
@@ -250,10 +263,11 @@ def apply(
         target_url=url,
         min_score=min_score,
         headless=headless,
-        model=model,
+        model=effective_model,
         dry_run=dry_run,
         continuous=continuous,
         workers=workers,
+        review_mode=review_mode,
     )
 
 
@@ -387,7 +401,7 @@ def followups(
     headless: Optional[bool] = typer.Option(None, "--headless/--no-headless", help="Browser without a window. Default: follow HEADLESS in run_settings.env (live)."),
     model: str = typer.Option("sonnet", "--model", "-m", help="Claude model."),
 ) -> None:
-    """Act on emails that need a step: verify links, finish incomplete applications, give consent."""
+    """Click account/email verification links automatically (complete_application & consent stay needs_human)."""
     _bootstrap()
     from applypilot.config import check_tier
     check_tier(3, "follow-ups")
@@ -425,28 +439,39 @@ def cover_letter(
 def send_email(
     to: list[str] = typer.Option(..., "--to", help="Recipient address, exactly as shown in the posting (repeat for several, max 3)."),
     subject: str = typer.Option(..., "--subject", help="Subject line, in the posting's language."),
-    body_file: str = typer.Option(..., "--body-file", help="Plain-text file holding the message body."),
+    body_file: Optional[str] = typer.Option(None, "--body-file", help="Plain-text file holding the message body."),
+    body: Optional[str] = typer.Option(None, "--body", help="Plain-text message body (alternative to --body-file)."),
     attach: list[str] = typer.Option([], "--attach", help="PDF to attach (repeat). The tailored CV goes here."),
-    job_url: Optional[str] = typer.Option(None, "--job-url", help="The job's URL (jobs.url): one email per job, recorded in logs/sent_emails.jsonl."),
+    job_url: Optional[str] = typer.Option(None, "--job-url", help="The job's URL (jobs.url): one draft per job, recorded in logs/email_drafts.jsonl."),
     cc: list[str] = typer.Option([], "--cc", help="Copy address (repeat), only when the posting names one."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Build and print the message, send nothing."),
-    force: bool = typer.Option(False, "--force", help="Send even if an email for this job URL was already sent."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Validate and print the draft without writing files."),
+    force: bool = typer.Option(False, "--force", help="Save a new draft even if one for this job URL already exists."),
 ) -> None:
-    """Send ONE application email from the candidate's Gmail (postings with no form, "send your CV to ...").
+    """Create a local application email DRAFT (.eml + .json). Never sends automatically.
 
-    Used by the apply agent. Prints EMAIL_SENT ... on success, EMAIL_ERROR=... (exit 1) otherwise.
+    Used by the apply agent for email-only postings ("send your CV to ...").
+    Prints EMAIL_DRAFT_SAVED ... on success, EMAIL_ERROR=... (exit 1) otherwise.
     """
     _bootstrap()
-    from applypilot.mailer import EmailError, send_application_email
+    from applypilot.mailer import EmailError, create_application_draft
+
+    if body is not None:
+        body_text = body
+    elif body_file:
+        try:
+            body_text = Path(body_file).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            typer.echo(f"EMAIL_ERROR=cannot read body file: {exc}")
+            raise typer.Exit(code=1)
+    else:
+        typer.echo("EMAIL_ERROR=provide --body-file or --body")
+        raise typer.Exit(code=1)
 
     try:
-        body = Path(body_file).expanduser().read_text(encoding="utf-8")
-    except OSError as exc:
-        typer.echo(f"EMAIL_ERROR=cannot read body file: {exc}")
-        raise typer.Exit(code=1)
-    try:
-        rec = send_application_email(to, subject, body, attach, job_url=job_url, cc=cc,
-                                     dry_run=dry_run, force=force)
+        rec = create_application_draft(
+            to, subject, body_text, attach, job_url=job_url, cc=cc,
+            dry_run=dry_run, force=force,
+        )
     except EmailError as exc:
         typer.echo(f"EMAIL_ERROR={exc}")
         raise typer.Exit(code=1)
@@ -454,10 +479,13 @@ def send_email(
         typer.echo(f"EMAIL_DRY_RUN to={','.join(rec['to'])} subject={rec['subject']!r} "
                    f"attachments={','.join(rec['attachments']) or 'none'}")
         typer.echo("--- body ---")
-        typer.echo(body.strip())
+        typer.echo(body_text.strip())
         return
-    typer.echo(f"EMAIL_SENT to={','.join(rec['to'])} message_id={rec['message_id']} "
-               f"attachments={','.join(rec['attachments']) or 'none'}")
+    typer.echo(
+        f"EMAIL_DRAFT_SAVED path={rec['draft_path']} to={','.join(rec['to'])} "
+        f"subject={rec['subject']!r} message_id={rec['message_id']} "
+        f"attachments={','.join(rec['attachments']) or 'none'}"
+    )
 
 
 @app.command()
@@ -486,6 +514,7 @@ def status() -> None:
     summary.add_row("Pending tailoring (7+)", str(stats["untailored_eligible"]))
     summary.add_row("Cover letters", str(stats["with_cover_letter"]))
     summary.add_row("Ready to apply", str(stats["ready_to_apply"]))
+    summary.add_row("Ready for review", str(stats["ready_for_review"]))
     summary.add_row("Applied", str(stats["applied"]))
     summary.add_row("Apply errors", str(stats["apply_errors"]))
 

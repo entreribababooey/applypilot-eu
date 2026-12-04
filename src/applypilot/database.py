@@ -129,7 +129,9 @@ def init_db(db_path: Path | str | None = None) -> sqlite3.Connection:
             last_attempted_at     TEXT,
             apply_duration_ms     INTEGER,
             apply_task_id         TEXT,
-            verification_confidence TEXT
+            verification_confidence TEXT,
+            review_screenshot     TEXT,
+            review_data           TEXT
         )
     """)
     conn.commit()
@@ -180,6 +182,8 @@ _ALL_COLUMNS: dict[str, str] = {
     "apply_duration_ms": "INTEGER",
     "apply_task_id": "TEXT",
     "verification_confidence": "TEXT",
+    "review_screenshot": "TEXT",
+    "review_data": "TEXT",
 }
 
 
@@ -320,7 +324,12 @@ def get_stats(conn: sqlite3.Connection | None = None) -> dict:
         "SELECT COUNT(*) FROM jobs "
         "WHERE tailored_resume_path IS NOT NULL "
         "AND applied_at IS NULL "
+        "AND (apply_status IS NULL OR apply_status = 'failed') "
         "AND application_url IS NOT NULL"
+    ).fetchone()[0]
+
+    stats["ready_for_review"] = conn.execute(
+        "SELECT COUNT(*) FROM jobs WHERE apply_status = 'ready_for_review'"
     ).fetchone()[0]
 
     return stats

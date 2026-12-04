@@ -43,7 +43,7 @@ RUN_DIR = LOG_DIR / "ui-runs"
 LANGS = ("en", "fr", "it")
 
 DEFAULT_UI = {
-    "schedule": {"enabled": False, "time": "00:00", "days": [0, 1, 2, 3, 4, 5, 6], "auto_apply": True, "auto_pipeline": True},
+    "schedule": {"enabled": False, "time": "00:00", "days": [0, 1, 2, 3, 4, 5, 6], "auto_apply": False, "auto_pipeline": True},
     "inbox": {"enabled": False, "interval_min": 10, "days": 3},
     "prices": {  # USD per 1M tokens
         "llm_input": 0.10, "llm_cached_input": 0.01, "llm_output": 0.50,
@@ -569,7 +569,14 @@ def scheduler_loop() -> None:
                 SCHED_STATE["next_inbox"] = None
             if ib.get("enabled") and table_exists("email_responses"):
                 cols = {r["name"] for r in rows("PRAGMA table_info(email_responses)")}
-                pending = scalar("SELECT count(*) FROM email_responses WHERE followup_status='pending'") if "followup_status" in cols else 0
+                pending = (
+                    scalar(
+                        "SELECT count(*) FROM email_responses "
+                        "WHERE followup_status='pending' AND followup='verify_link'"
+                    )
+                    if "followup_status" in cols and "followup" in cols
+                    else 0
+                )
                 # follow-ups use their own browser profile, so only another follow-up run, a full
                 # round or a Gmail check (which writes the same rows) holds them back
                 busy = any(r.running and r.kind in ("followups", "round", "inbox") for r in RUNS.values())
@@ -610,6 +617,12 @@ async def auth(request: Request, call_next):
 def _startup() -> None:
     config.load_env()
     try:
+        from applypilot.database import ensure_columns
+        with db() as conn:
+            ensure_columns(conn)
+    except Exception:
+        pass
+    try:
         if table_exists("email_responses"):
             cols = {r["name"] for r in rows("PRAGMA table_info(email_responses)")}
             if "handled" not in cols:
@@ -618,6 +631,71 @@ def _startup() -> None:
     except Exception:
         pass
     threading.Thread(target=scheduler_loop, daemon=True, name="scheduler").start()
+
+
+def _parse_review_row(r: dict) -> dict:
+    """Build a JSON-serializable review item from a jobs DB row."""
+    raw = r.get("review_data")
+    parsed: dict = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            parsed = {"summary": str(raw)}
+    shot = r.get("review_screenshot") or parsed.get("screenshot")
+    shot_url = None
+    if shot:
+        p = Path(shot)
+        if p.exists():
+            shot_url = f"/files/review/{p.name}"
+    cv_pdf = Path(r["tailored_resume_path"]).with_suffix(".pdf") if r.get("tailored_resume_path") else None
+    cl_pdf = Path(r["cover_letter_path"]).with_suffix(".pdf") if r.get("cover_letter_path") else None
+    draft_path = parsed.get("email_draft_path")
+    draft_url = None
+    if draft_path:
+        dp = Path(draft_path)
+        if dp.exists():
+            draft_url = f"/files/draft/{dp.name}"
+    return {
+        "url": r["url"],
+        "application_url": r.get("application_url") or r["url"],
+        "title": r["title"],
+        "site": r.get("site"),
+        "location": r.get("location"),
+        "country": country_of(r.get("location")),
+        "fit_score": r.get("fit_score"),
+        "apply_status": r.get("apply_status"),
+        "agent_id": r.get("agent_id"),
+        "last_attempted_at": r.get("last_attempted_at"),
+        "review_screenshot": shot_url,
+        "review_data": parsed,
+        "summary": parsed.get("summary", ""),
+        "cdp_port": parsed.get("cdp_port"),
+        "email_draft_url": draft_url,
+        "email_draft_path": draft_path,
+        "cv_pdf": f"/files/cv/{cv_pdf.name}" if cv_pdf and cv_pdf.exists() else None,
+        "cl_pdf": f"/files/cl/{cl_pdf.name}" if cl_pdf and cl_pdf.exists() else None,
+    }
+
+
+def _list_reviews() -> list[dict]:
+    if not table_exists("jobs"):
+        return []
+    cols = {r["name"] for r in rows("PRAGMA table_info(jobs)")}
+    extra = ", review_screenshot, review_data" if {"review_screenshot", "review_data"} <= cols else ", NULL review_screenshot, NULL review_data"
+    items = rows(
+        f"SELECT url, application_url, title, location, site, fit_score, apply_status, agent_id, "
+        f"last_attempted_at, tailored_resume_path, cover_letter_path{extra} "
+        f"FROM jobs WHERE apply_status='ready_for_review' "
+        f"ORDER BY coalesce(last_attempted_at, discovered_at) DESC"
+    )
+    return [_parse_review_row(r) for r in items]
+
+
+@app.get("/api/reviews")
+def reviews_list():
+    items = _list_reviews()
+    return {"total": len(items), "items": items}
 
 
 # overview ---------------------------------------------------------------
@@ -630,6 +708,8 @@ def overview():
                 coalesce(sum(tailored_resume_path IS NOT NULL),0) tailored,
                 coalesce(sum(apply_status='applied'),0) applied, coalesce(sum(apply_status='failed'),0) failed,
                 coalesce(sum(apply_status='in_progress'),0) in_progress,
+                coalesce(sum(apply_status='ready_for_review'),0) ready_for_review,
+                coalesce(sum(apply_status='manual'),0) manual,
                 coalesce(sum(tailored_resume_path IS NOT NULL AND apply_status IS NULL AND fit_score >= ?),0) queued
                 FROM jobs""", (int(run_settings()["MIN_SCORE"]),))[0]
     day_ago = (now - timedelta(days=1)).isoformat()
@@ -669,7 +749,7 @@ def overview():
     # activity feed
     events = []
     for r in rows("""SELECT title, location, apply_status, apply_error, coalesce(applied_at, last_attempted_at) at, url
-                     FROM jobs WHERE apply_status IN ('applied','failed') AND coalesce(applied_at, last_attempted_at) IS NOT NULL
+                     FROM jobs WHERE apply_status IN ('applied','failed','ready_for_review','manual') AND coalesce(applied_at, last_attempted_at) IS NOT NULL
                      ORDER BY at DESC LIMIT 25"""):
         events.append({"at": r["at"], "type": r["apply_status"], "title": r["title"], "sub": r["location"],
                        "detail": r["apply_error"] or "", "url": r["url"]})
@@ -685,11 +765,11 @@ def overview():
         cols = {r["name"] for r in rows("PRAGMA table_info(email_responses)")}
         has_fu = "followup" in cols
         fu_sel = ", followup, followup_status, followup_note" if has_fu else ", NULL followup, NULL followup_status, NULL followup_note"
-        # for the human: emails only a person can answer (questions, tests, recruiter messages), plus
-        # the ones the follow-up agent tried and gave up on
+        # for the human: emails needing judgment or confirmation (questions, tests, recruiter messages,
+        # complete_application, consent), plus any verify_link follow-ups that failed/needed human help
         needs_human = """job_related=1 AND coalesce(handled,0)=0 AND (
-                  (category='info_request' AND coalesce(followup,'human') NOT IN ('verify_link','complete_application','consent','optional'))
-               OR followup = 'human'
+                  (category='info_request' AND coalesce(followup,'human') NOT IN ('verify_link','optional'))
+               OR followup IN ('human','complete_application','consent')
                OR coalesce(followup_status,'') IN ('needs_human','failed'))"""
         todo["emails"] = rows(f"""SELECT message_id, received_at, company, summary, action, subject, category{fu_sel}
             FROM email_responses WHERE {needs_human} ORDER BY received_at DESC LIMIT 12""")
@@ -698,7 +778,7 @@ def overview():
             e["gmail"] = f"https://mail.google.com/mail/u/0/#search/rfc822msgid%3A{(e['message_id'] or '').strip('<>')}"
         if has_fu:
             todo["auto"] = rows("""SELECT message_id, received_at, company, summary, followup, followup_status, followup_note
-                FROM email_responses WHERE followup IN ('verify_link','complete_application','consent')
+                FROM email_responses WHERE followup = 'verify_link'
                 AND coalesce(followup_status,'') IN ('pending','done') AND received_at > datetime('now','-7 days')
                 ORDER BY (followup_status='pending') DESC, received_at DESC LIMIT 15""")
     todo["forms"] = rows("""SELECT url, title, location, replace(apply_error,'missing_required_','') missing FROM jobs
@@ -706,6 +786,7 @@ def overview():
 
     return {
         "counts": j,
+        "reviews": _list_reviews(),
         "todo": todo,
         "per_day": [{"day": d, "n": per_day.get(d, 0)} for d in days],
         "countries": [{"name": k, "n": v} for k, v in countries.most_common(12)],
@@ -777,12 +858,15 @@ def queue_status() -> dict:
         except Exception:
             q[st] = 0
     q["apply"] = _ready_to_apply()
+    q["review"] = scalar("SELECT count(*) FROM jobs WHERE apply_status='ready_for_review'") or 0
     q["parked"] = scalar("SELECT count(*) FROM jobs WHERE apply_status='failed' AND apply_error LIKE 'missing_required%'") or 0
     q["followups"] = 0
     if table_exists("email_responses"):
         cols = {r["name"] for r in rows("PRAGMA table_info(email_responses)")}
-        if "followup_status" in cols:
-            q["followups"] = scalar("SELECT count(*) FROM email_responses WHERE followup_status='pending'") or 0
+        if "followup_status" in cols and "followup" in cols:
+            q["followups"] = scalar(
+                "SELECT count(*) FROM email_responses WHERE followup_status='pending' AND followup='verify_link'"
+            ) or 0
     day_ago = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
     q["discover"] = {
         "last_at": scalar("SELECT max(discovered_at) FROM jobs"),
@@ -821,6 +905,10 @@ def applications(status: str = "applied", q: str = "", country: str = "", limit:
     where, params = [], []
     if status == "applied":
         where.append("apply_status='applied'")
+    elif status == "review":
+        where.append("apply_status='ready_for_review'")
+    elif status == "manual":
+        where.append("apply_status='manual'")
     elif status == "failed":
         where.append("apply_status='failed'")
     elif status == "parked":
@@ -859,6 +947,8 @@ _POSTING_STAGES = {
     "match": "fit_score >= ?",
     "below": "fit_score IS NOT NULL AND fit_score < ?",
     "cv": "tailored_resume_path IS NOT NULL AND apply_status IS NULL",
+    "review": "apply_status='ready_for_review'",
+    "manual": "apply_status='manual'",
     "applied": "apply_status='applied'",
     "failed": "apply_status='failed'",
 }
@@ -978,6 +1068,7 @@ def job_detail(url: str):
 
     cv_pdf = Path(job["tailored_resume_path"]).with_suffix(".pdf") if job.get("tailored_resume_path") else None
     cl_pdf = Path(job["cover_letter_path"]).with_suffix(".pdf") if job.get("cover_letter_path") else None
+    review_meta = _parse_review_row(job) if (job.get("review_screenshot") or job.get("review_data") or job.get("apply_status") == "ready_for_review") else None
     emails = rows("SELECT received_at, category, company, summary, action, subject FROM email_responses "
                   "WHERE job_url = ? ORDER BY received_at DESC", (url,)) if table_exists("email_responses") else []
     return {
@@ -990,6 +1081,9 @@ def job_detail(url: str):
         "cover_text": read(job.get("cover_letter_path")),
         "cv_pdf": f"/files/cv/{cv_pdf.name}" if cv_pdf and cv_pdf.exists() else None,
         "cl_pdf": f"/files/cl/{cl_pdf.name}" if cl_pdf and cl_pdf.exists() else None,
+        "review_screenshot": review_meta["review_screenshot"] if review_meta else None,
+        "review_data": review_meta["review_data"] if review_meta else None,
+        "email_draft_url": review_meta["email_draft_url"] if review_meta else None,
         "agent_notes": worker_notes(job),
         "emails": emails,
     }
@@ -997,7 +1091,12 @@ def job_detail(url: str):
 
 @app.get("/files/{kind}/{name}")
 def files(kind: str, name: str):
-    base = {"cv": config.TAILORED_DIR, "cl": config.COVER_LETTER_DIR}.get(kind)
+    base = {
+        "cv": config.TAILORED_DIR,
+        "cl": config.COVER_LETTER_DIR,
+        "review": config.REVIEW_DIR,
+        "draft": config.EMAIL_DRAFT_DIR,
+    }.get(kind)
     if not base:
         raise HTTPException(404)
     path = (base / name).resolve()
@@ -1306,12 +1405,20 @@ def followups_list():
         return {"items": [], "pending": 0}
     items = rows("""SELECT message_id, received_at, company, subject, summary, followup, followup_link, followup_status, followup_note
                     FROM email_responses WHERE followup IN ('verify_link','complete_application','consent')
-                    ORDER BY (followup_status='pending') DESC, received_at DESC LIMIT 100""")
-    return {"items": items, "pending": sum(1 for i in items if i["followup_status"] == "pending")}
+                    ORDER BY (followup='verify_link' AND followup_status='pending') DESC, received_at DESC LIMIT 100""")
+    return {
+        "items": items,
+        "pending": sum(1 for i in items if i["followup"] == "verify_link" and i["followup_status"] == "pending"),
+    }
 
 
 @app.post("/api/followups/{message_id:path}/reset")
 def followups_reset(message_id: str):
+    row = rows("SELECT followup FROM email_responses WHERE message_id=?", (message_id,))
+    if not row:
+        raise HTTPException(404, "follow-up not found")
+    if row[0].get("followup") != "verify_link":
+        raise HTTPException(400, "complete_application and consent require manual confirmation")
     with db() as conn:
         conn.execute("UPDATE email_responses SET followup_status='pending', handled=0 WHERE message_id=?", (message_id,))
         conn.commit()
@@ -1329,6 +1436,8 @@ def job_action(data: dict = Body(...)):
     with db() as conn:
         if action == "skip":
             conn.execute("UPDATE jobs SET apply_status='failed', apply_error='skipped by you', apply_attempts=99, agent_id=NULL WHERE url=?", (url,))
+        elif action == "manual":
+            conn.execute("UPDATE jobs SET apply_status='manual', apply_error='moved to manual', agent_id=NULL WHERE url=?", (url,))
         elif action == "requeue":
             conn.execute("UPDATE jobs SET apply_status=NULL, apply_error=NULL, apply_attempts=0, agent_id=NULL WHERE url=?", (url,))
         elif action == "mark_applied":

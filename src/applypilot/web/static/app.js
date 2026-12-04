@@ -147,6 +147,8 @@ const errLabel = (e) => ERR_LABEL[e] || (e && e.startsWith("missing_required_") 
 
 function statusChip(status, error) {
   if (status === "applied") return h("span", { class: "chip good" }, "Applied");
+  if (status === "ready_for_review") return h("span", { class: "chip warn" }, "待确认");
+  if (status === "manual") return h("span", { class: "chip info" }, "转手动");
   if (status === "in_progress") return h("span", { class: "chip info" }, "Applying now");
   if (status === "failed" && (error || "").startsWith("missing_required")) return h("span", { class: "chip warn" }, "Needs info");
   if (status === "failed" && error === "duplicate_application") return h("span", { class: "chip" }, "Duplicate");
@@ -262,7 +264,12 @@ async function pollSide() {
     const next = roundText(l, "Next round ");
     const q = l.queue || {};
     const pipe = (q.enrich || 0) + (q.score || 0) + (q.tailor || 0) + (q.pdf || 0);
-    const waiting = [pipe ? `${fmtNum(pipe)} to score & tailor` : "", q.apply ? `${fmtNum(q.apply)} to apply` : "", q.followups ? `${q.followups} follow-ups` : ""].filter(Boolean);
+    const waiting = [
+      q.review ? `${fmtNum(q.review)} 待确认` : "",
+      pipe ? `${fmtNum(pipe)} to score & tailor` : "",
+      q.apply ? `${fmtNum(q.apply)} to apply` : "",
+      q.followups ? `${q.followups} follow-ups` : "",
+    ].filter(Boolean);
     mount(el, h("span", { class: "dot" }), h("span", {}, txt, h("br"), h("span", { class: "muted" }, next),
       waiting.length ? [h("br"), h("span", { class: "muted" }, "Waiting: " + waiting.join(" · "))] : null));
   } catch (_) {}
@@ -291,17 +298,27 @@ async function openJob(url) {
       h("span", { class: "spacer" }),
       h("a", { class: "btn sm", href: j.application_url || j.url, target: "_blank", rel: "noopener" }, "Open posting"),
       j.cv_pdf && h("a", { class: "btn sm", href: j.cv_pdf, target: "_blank" }, "CV (PDF)"),
-      j.cl_pdf && h("a", { class: "btn sm", href: j.cl_pdf, target: "_blank" }, "Cover letter (PDF)")),
+      j.cl_pdf && h("a", { class: "btn sm", href: j.cl_pdf, target: "_blank" }, "Cover letter (PDF)"),
+      j.email_draft_url && h("a", { class: "btn sm", href: j.email_draft_url, target: "_blank" }, "Email draft (.eml)")),
     h("dl", { class: "kv" },
       h("dt", {}, "Applied"), h("dd", {}, j.applied_at ? when(j.applied_at) : "–"),
       j.error && [h("dt", {}, "Outcome"), h("dd", {}, errLabel(j.error))],
       h("dt", {}, "Why it matched"), h("dd", {}, (j.score_reasoning || "–").split("\n").pop())),
     j.error && failHelp(j.error) ? h("div", { class: "callout" + ((j.error || "").startsWith("missing_required") ? "" : " info") }, failHelp(j.error)) : null,
     h("div", { class: "actions" }, h("span", { class: "lbl" }, "Actions"),
+      j.status !== "applied" && h("button", { class: "btn sm primary", onclick: () => jobAction(url, "mark_applied", "已标记为已提交") }, "我已手动提交"),
+      j.status !== "applied" && h("button", { class: "btn sm", onclick: () => jobAction(url, "skip", "已跳过") }, "跳过"),
+      j.status !== "applied" && j.status !== "manual" && h("button", { class: "btn sm", onclick: () => jobAction(url, "manual", "已转手动") }, "转手动"),
       j.status !== "applied" && h("button", { class: "btn sm", onclick: () => jobAction(url, "requeue", "Back in the queue") }, "Re-queue"),
-      j.status !== "applied" && h("button", { class: "btn sm", onclick: () => jobAction(url, "skip", "Skipped") }, "Skip this job"),
-      j.status !== "applied" && h("button", { class: "btn sm", onclick: () => confirm("Mark as applied? Use this if you applied by hand.") && jobAction(url, "mark_applied", "Marked as applied") }, "I applied by hand"),
       h("button", { class: "btn sm", onclick: () => confirm("Throw away this CV and cover letter so they are rebuilt on the next round?") && jobAction(url, "retailor", "Will be rebuilt on the next round") }, "Rebuild CV next round")),
+    (j.review_screenshot || (j.review_data && j.review_data.summary)) ? h("div", { class: "section" },
+      h("h2", {}, "提交前检查 (Pre-submit review)"),
+      j.review_screenshot && h("div", { style: "margin-bottom:10px" },
+        h("a", { href: j.review_screenshot, target: "_blank", rel: "noopener" },
+          h("img", { src: j.review_screenshot, alt: "Pre-submit screenshot", style: "max-width:100%;border-radius:8px;border:1px solid var(--border,#ddd);display:block" }))),
+      j.review_data && j.review_data.summary && h("details", { open: true },
+        h("summary", {}, "已填内容摘要"),
+        h("pre", { class: "log tall" }, j.review_data.summary))) : null,
     j.emails.length ? h("div", { class: "section" }, h("h2", {}, "Emails from this employer"),
       j.emails.map((m) => h("div", { class: "row", style: "padding:6px 0" }, catChip(m.category), h("span", {}, m.summary), h("span", { class: "muted small" }, when(m.received_at))))) : null,
     h("div", { class: "section" },
@@ -334,6 +351,36 @@ routes.overview = async (view) => {
             live.in_progress.length ? h("div", { class: "small" }, "Applying to: ", live.in_progress.map((j) => j.title).join(" · ")) : null))
       : null;
 
+    const reviews = o.reviews || [];
+    const reviewCard = reviews.length ? h("div", { class: "card section" },
+      h("div", { class: "row", style: "margin-bottom:10px" },
+        h("h2", { style: "margin:0" }, `待确认 (${reviews.length})`),
+        h("span", { class: "muted small" }, "表单已填好并停在提交前，Chrome 窗口保持打开；核对后请手动提交并点击对应按钮"),
+        h("span", { class: "spacer" }),
+        h("a", { class: "btn sm", href: "#/applications" }, "查看全部")),
+      h("div", { style: "display:grid;gap:12px" }, reviews.map((rv) => h("div", { style: "border:1px solid var(--border,#e5e7eb);border-radius:8px;padding:12px" },
+        h("div", { class: "row", style: "gap:8px;margin-bottom:8px;flex-wrap:wrap" },
+          h("a", { href: "#", class: "t-title", style: "font-weight:600", onclick: (ev) => { ev.preventDefault(); openJob(rv.url); } }, rv.title),
+          h("span", { class: "chip warn" }, "待确认"),
+          rv.fit_score != null && h("span", { class: "chip plain" }, `Fit ${rv.fit_score}/10`),
+          rv.cdp_port && h("span", { class: "chip info" }, `Chrome :${rv.cdp_port}`),
+          h("span", { class: "muted small" }, [rv.site, rv.location].filter(Boolean).join(" · ")),
+          h("span", { class: "spacer" }),
+          h("a", { class: "btn sm", href: rv.application_url || rv.url, target: "_blank", rel: "noopener" }, "打开页面"),
+          rv.cv_pdf && h("a", { class: "btn sm", href: rv.cv_pdf, target: "_blank" }, "CV"),
+          rv.cl_pdf && h("a", { class: "btn sm", href: rv.cl_pdf, target: "_blank" }, "CL"),
+          rv.email_draft_url && h("a", { class: "btn sm", href: rv.email_draft_url, target: "_blank" }, "邮件草稿")),
+        rv.review_screenshot && h("div", { style: "margin:8px 0" },
+          h("a", { href: rv.review_screenshot, target: "_blank", rel: "noopener" },
+            h("img", { src: rv.review_screenshot, alt: "Pre-submit screenshot", style: "max-height:240px;max-width:100%;border-radius:6px;border:1px solid var(--border,#ddd)" }))),
+        rv.summary && h("details", { style: "margin:6px 0" },
+          h("summary", { class: "small" }, "查看已填内容摘要"),
+          h("pre", { class: "log", style: "max-height:200px" }, rv.summary)),
+        h("div", { class: "row", style: "gap:8px;margin-top:8px" },
+          h("button", { class: "btn sm primary", onclick: () => jobAction(rv.url, "mark_applied", "已标记为已提交") }, "我已手动提交"),
+          h("button", { class: "btn sm", onclick: () => jobAction(rv.url, "skip", "已跳过") }, "跳过"),
+          h("button", { class: "btn sm", onclick: () => jobAction(rv.url, "manual", "已转手动") }, "转手动")))))) : null;
+
     const todo = o.todo || { emails: [], forms: [], auto: [] };
     const FU = { verify_link: "Verify link", complete_application: "Finish application", consent: "Give consent" };
     const autoCard = (todo.auto || []).length ? h("div", { class: "card section" }, h("div", { class: "row", style: "margin-bottom:10px" }, h("h2", { style: "margin:0" }, "ApplyPilot is handling these"),
@@ -344,7 +391,7 @@ routes.overview = async (view) => {
     const todoCard = (todo.emails.length || todo.forms.length) ? h("div", { class: "card section" }, h("h2", {}, "Needs you"),
       h("div", { class: "todo" },
         h("div", {}, h("h3", {}, "Emails asking for something"), todo.emails.length ? h("ul", {}, todo.emails.map((e) => h("li", {},
-          h("div", {}, h("div", { class: "t-title" }, e.company || e.subject), h("div", { class: "t-sub" }, (e.followup_status === "needs_human" || e.followup_status === "failed") ? "ApplyPilot tried: " + (e.followup_note || "") : (e.action || e.summary))),
+          h("div", {}, h("div", { class: "t-title" }, e.company || e.subject), h("div", { class: "t-sub" }, (e.followup_status === "needs_human" || e.followup_status === "failed") ? "Needs your confirmation: " + (e.followup_note || e.action || e.summary || "") : (e.action || e.summary))),
           h("div", { class: "row" }, h("a", { class: "btn sm", href: e.gmail, target: "_blank", rel: "noopener" }, "Open"),
             h("button", { class: "btn sm ghost", title: "Mark as handled", onclick: async () => { await api("/api/responses/handled", { method: "POST", body: { message_id: e.message_id, handled: true } }); render(); } }, "Done"))))) : h("p", { class: "muted small" }, "Nothing pending.")),
         h("div", {}, h("h3", {}, "Forms waiting for a fact"), todo.forms.length ? h("ul", {}, todo.forms.map((f) => h("li", {},
@@ -354,16 +401,17 @@ routes.overview = async (view) => {
 
     mount(view, 
       h("div", { class: "head" },
-        h("div", {}, h("h1", {}, "Overview"), h("p", { class: "sub" }, `${fmtNum(c.total)} postings found · ${fmtNum(c.matches)} matched your profile · ${fmtNum(c.queued)} ready to send`)),
+        h("div", {}, h("h1", {}, "Overview"), h("p", { class: "sub" }, `${fmtNum(c.total)} postings found · ${fmtNum(c.matches)} matched your profile · ${fmtNum(c.ready_for_review || 0)} 待确认 · ${fmtNum(c.queued)} ready to send`)),
         h("div", { class: "row" }, h("a", { class: "btn", href: "#/responses" }, "Responses"), h("button", { class: "btn primary", onclick: () => startRun("round") }, "Run a round now"))),
       h("div", { class: "kpis" },
         h("div", { class: "kpi hero" }, h("div", { class: "l" }, "Applications sent"), h("div", { class: "v" }, fmtNum(c.applied)), h("div", { class: "d" }, `${fmtNum(c.applied_24h)} in the last 24 h`)),
         h("div", { class: "kpi" }, h("div", { class: "l" }, "Companies that replied"), h("div", { class: "v" }, fmtNum(o.responses.replied_companies || 0)), h("div", { class: "d" }, (c.applied ? Math.round(((o.responses.replied_companies || 0) / c.applied) * 100) + "% of applications · " : "") + "a person wrote back")),
         h("div", { class: "kpi" }, h("div", { class: "l" }, "Interviews & tests"), h("div", { class: "v" }, fmtNum(good)), h("div", { class: "d" }, `${fmtNum(r.offer || 0)} offers`)),
-        h("div", { class: "kpi" }, h("div", { class: "l" }, "Needs your action"), h("div", { class: "v" }, fmtNum(actionNeeded + (c.parked || 0))), h("div", { class: "d" }, `${actionNeeded} emails · ${c.parked || 0} forms`)),
+        h("div", { class: "kpi" }, h("div", { class: "l" }, "Needs your action"), h("div", { class: "v" }, fmtNum((c.ready_for_review || 0) + actionNeeded + (c.parked || 0))), h("div", { class: "d" }, `${c.ready_for_review || 0} 待确认 · ${actionNeeded} emails · ${c.parked || 0} forms`)),
         h("div", { class: "kpi" }, h("div", { class: "l" }, "Rejections"), h("div", { class: "v" }, fmtNum(o.responses.rejected_companies != null ? o.responses.rejected_companies : (r.rejection || 0))), h("div", { class: "d" }, `companies · ${fmtNum(r.rejection || 0)} emails`)),
         h("div", { class: "kpi" }, h("div", { class: "l" }, "Ready to apply"), h("div", { class: "v" }, fmtNum(c.queued)), h("div", { class: "d" }, "CV ready, not sent yet"))),
       liveCard,
+      reviewCard,
       todoCard,
       autoCard,
       h("div", { class: "grid g-main section" },
@@ -406,7 +454,7 @@ async function startRun(kind) {
 routes.applications = async (view) => {
   const DEFAULTS = { status: "applied", q: "", country: "" };
   const state = remembered("applications", DEFAULTS);
-  const tabs = [["applied", "Sent"], ["queued", "Ready to send"], ["parked", "Needs info"], ["failed", "Not sent"], ["matches", "All matches"]];
+  const tabs = [["review", "待确认"], ["applied", "Sent"], ["manual", "转手动"], ["queued", "Ready to send"], ["parked", "Needs info"], ["failed", "Not sent"], ["matches", "All matches"]];
   const list = h("div");
   const counts = {};
   const tabBar = h("div", { class: "tabs" });
@@ -425,7 +473,7 @@ routes.applications = async (view) => {
     counts[state.status] = d.total;
     drawTabs();
     exportBtn.href = `/api/applications.csv?status=${state.status}`;
-    exportBtn.textContent = { applied: "Export sent (CSV)", queued: "Export queue (CSV)", parked: "Export (CSV)", failed: "Export (CSV)", matches: "Export matches (CSV)" }[state.status];
+    exportBtn.textContent = { review: "Export 待确认 (CSV)", applied: "Export sent (CSV)", manual: "Export 转手动 (CSV)", queued: "Export queue (CSV)", parked: "Export (CSV)", failed: "Export (CSV)", matches: "Export matches (CSV)" }[state.status] || "Export (CSV)";
     mount(banner, state.status === "parked" && d.total ? h("div", { class: "callout", style: "margin-bottom:14px" },
       "These forms asked for a fact that is not in your profile. Add it under Profile → Extra facts (or the matching field), then ",
       h("button", { class: "btn sm", style: "margin-left:6px", onclick: async () => { const r = await api("/api/jobs/requeue_parked", { method: "POST" }); toast(`${r.requeued} re-queued`); load(); } }, "Re-queue all")) : null);
@@ -457,7 +505,7 @@ routes.postings = async (view) => {
   const DEFAULTS = { q: "", stage: "all", site: "", country: "", score: "", sort: "newest", offset: 0 };
   const state = remembered("postings", DEFAULTS);
   const PAGE = 100;
-  const STAGES = [["all", "Everything"], ["unscored", "Not scored yet"], ["scored", "Scored"], ["match", "Matches"], ["below", "Below the bar"], ["cv", "CV ready, not sent"], ["applied", "Applied"], ["failed", "Not sent"]];
+  const STAGES = [["all", "Everything"], ["unscored", "Not scored yet"], ["scored", "Scored"], ["match", "Matches"], ["below", "Below the bar"], ["cv", "CV ready, not sent"], ["review", "待确认"], ["manual", "转手动"], ["applied", "Applied"], ["failed", "Not sent"]];
   const SCORES = [["", "Any score"], ["8+", "8 and up"], ["7+", "7 and up"], ["6+", "6 and up"], ...[10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0].map((n) => [String(n), `Exactly ${n}`])];
   const kpis = h("div", { class: "kpis", style: "grid-template-columns:repeat(5,1fr);margin-bottom:16px" });
   const hist = h("div", { class: "card", style: "margin-bottom:16px" });

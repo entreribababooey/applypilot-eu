@@ -480,7 +480,8 @@ def _build_duplicate_check(job: dict) -> str:
 def build_prompt(job: dict, tailored_resume: str,
                  cover_letter: str | None = None,
                  dry_run: bool = False,
-                 dest_dir: "Path | None" = None) -> str:
+                 dest_dir: "Path | None" = None,
+                 review_mode: bool = True) -> str:
     """Build the full instruction prompt for the apply agent.
 
     Loads the user profile and search config internally. All personal data
@@ -492,6 +493,9 @@ def build_prompt(job: dict, tailored_resume: str,
         tailored_resume: Plain-text content of the tailored resume.
         cover_letter: Optional plain-text cover letter content.
         dry_run: If True, tell the agent not to click Submit.
+        dest_dir: Working directory where upload PDFs are staged.
+        review_mode: If True (default), fill the form and stop right before
+            the final Submit button, returning RESULT:READY_FOR_REVIEW.
 
     Returns:
         Complete prompt string for the AI agent.
@@ -583,9 +587,10 @@ def build_prompt(job: dict, tailored_resume: str,
     duplicate_check = _build_duplicate_check(job)
     captcha_section = _build_captcha_section()
 
-    # The applypilot CLI the agent may call with the Bash tool (cover letters, application emails)
-    import sys as _sys
-    cover_cmd = str(Path(_sys.executable).parent / "applypilot")
+    # The applypilot CLI is exposed on PATH by the launcher so --allowedTools
+    # can match `Bash(applypilot cover-letter *)` and `Bash(applypilot send-email *)`
+    # without permitting arbitrary shell commands.
+    cover_cmd = "applypilot"
 
     # Cover letter: written on demand, only when the form has a place for one (user rule 2026-11-03)
     city = personal.get("city", "")
@@ -601,7 +606,7 @@ def build_prompt(job: dict, tailored_resume: str,
             "NOT WRITTEN YET. Cover letters are produced only when an application has a place for one.\n"
             "If this form has a cover-letter field or upload (required OR optional), run this command with the "
             "Bash tool and wait for it to finish (30-60 seconds):\n"
-            f'  "{cover_cmd}" cover-letter --url "{job["url"]}" --dest "{dest_dir}"\n'
+            f'  {cover_cmd} cover-letter --url "{job["url"]}" --dest "{dest_dir}"\n'
             "It prints COVER_LETTER_PDF=<path> (upload that file to a file field) and the letter text between "
             "COVER_LETTER_TEXT_BEGIN and COVER_LETTER_TEXT_END (paste that into a text field).\n"
             "No cover-letter field on the form -> do NOT run the command and do not add a letter anywhere else.\n"
@@ -617,9 +622,9 @@ def build_prompt(job: dict, tailored_resume: str,
     phone_country = ((personal.get("extra_facts") or {}).get("phone_country_code")
                      or "the country of the profile phone number")
 
-    # Email-only postings: the agent writes the message and sends it with `applypilot send-email`
-    # (Gmail SMTP, same app password as the inbox tracker). Local patch 2026-11-03.
-    from applypilot.mailer import is_configured as _smtp_ready
+    # Email-only postings: NEVER send automatically. Create a local draft via
+    # `applypilot send-email` and hand off for manual review (RESULT:READY_FOR_REVIEW).
+    from applypilot.mailer import is_configured as _mailer_ready
     has_gmail = (Path.home() / ".gmail-mcp" / "gcp-oauth.keys.json").exists()
     # How an application email should read (user rule 2026-11-13: fuller, and written like a person)
     email_style = (
@@ -638,37 +643,33 @@ def build_prompt(job: dict, tailored_resume: str,
         'record"). ONLY facts from the TAILORED RESUME and the posting: no invented facts, no salary unless the '
         "posting asks for one."
     )
-    if _smtp_ready():
-        body_file = str(dest_dir / "application_email.txt")
+    if _mailer_ready():
+        body_file_rel = "application_email.txt"
         email_only_rule = (
             'If the posting has NO application form and says to apply by email ("send your CV to ...", '
-            '"candidature par e-mail", "inviare il CV a ..."), apply by email:\n'
+            '"candidature par e-mail", "inviare il CV a ..."), DO NOT send the email automatically -- '
+            "save a local draft for user review:\n"
             "   a. Copy the recipient address EXACTLY as written on the posting. No address visible -> "
             "RESULT:FAILED:email_only_no_address. Never guess, derive or look up an address.\n"
-            f"   b. Write the message in {lang_name} to the file {body_file} (Write tool). {email_style}\n"
+            f"   b. Write the message in {lang_name} to the file {body_file_rel} (Write tool). {email_style}\n"
             "   c. If the posting asks for a cover letter, run the cover-letter command from the COVER LETTER "
             "section first and attach its PDF too.\n"
-            "   d. Send it with the Bash tool and wait for it to finish:\n"
-            f'      "{cover_cmd}" send-email --to "<address>" --subject "<Application for {job["title"]} - '
-            f'{full_name}, written in {lang_name}>" --body-file "{body_file}" --attach "{pdf_path}" '
+            "   d. Save the draft (never auto-sent) with the Bash tool and wait for it to finish:\n"
+            f'      {cover_cmd} send-email --to "<address>" --subject "<Application for {job["title"]} - '
+            f'{full_name}, written in {lang_name}>" --body-file "{body_file_rel}" --attach "{pdf_path}" '
             f'--job-url "{job["url"]}"\n'
             '      (add --attach "<cover letter PDF>" when one was written; --cc "<address>" only for a second '
-            "address the posting names)\n"
-            "   e. EMAIL_SENT printed -> output RESULT:APPLIED and stop. EMAIL_ERROR printed -> "
-            "RESULT:FAILED:email_send_error (<the error>). Never resend an email that went out. The one exception: "
-            "EMAIL_ERROR says the body is too short -> nothing was sent, so rewrite the message to the length asked "
+            "address the posting names; NEVER use Gmail MCP send_email)\n"
+            "   e. EMAIL_DRAFT_SAVED printed -> take a screenshot to \"review_screenshot.png\", print the draft "
+            "details (to, subject, draft path, attachments, and body summary) between REVIEW_SUMMARY_BEGIN and "
+            "REVIEW_SUMMARY_END, then output RESULT:READY_FOR_REVIEW and stop. "
+            "EMAIL_ERROR printed -> RESULT:FAILED:email_draft_error (<the error>). The one exception: "
+            "EMAIL_ERROR says the body is too short -> nothing was saved, so rewrite the message to the length asked "
             "above and run the command one more time."
-        )
-    elif has_gmail:
-        email_only_rule = (
-            f'If email-only (page says "email resume to X"):\n'
-            f'   - send_email with subject "Application for {job["title"]} -- {full_name}", '
-            f'body written like this: {email_style} Attach resume PDF: ["{pdf_path}"]\n'
-            f'   - Output RESULT:APPLIED. Done.'
         )
     else:
         email_only_rule = (
-            'If email-only (page says "email resume to X"): you have NO email tool. '
+            'If email-only (page says "email resume to X"): you have NO email draft tool configured. '
             "Output RESULT:FAILED:email_only_application and stop."
         )
     if has_gmail:
@@ -692,13 +693,80 @@ def build_prompt(job: dict, tailored_resume: str,
     last_name = full_name.split()[-1] if " " in full_name else ""
     display_name = f"{preferred_name} {last_name}".strip()
 
-    # Dry-run: override submit instruction
+    # Submit / review mode instructions
     if dry_run:
-        submit_instruction = "IMPORTANT: Do NOT click the final Submit/Apply button. Review the form, verify all fields, then output RESULT:APPLIED with a note that this was a dry run."
+        role_header = (
+            "You are a job application agent running in DRY-RUN mode. Fill the form accurately, "
+            "stop before final submission, and verify every field."
+        )
+        mission_text = (
+            "Prepare a complete, accurate application without clicking the final Submit/Apply button. "
+            "Use the profile and resume as source data -- adapt to fit each form's format."
+        )
+        submit_instruction = (
+            "IMPORTANT (DRY RUN): Do NOT click the final Submit/Apply button. Review the form, "
+            "verify all fields, then output RESULT:APPLIED with a note that this was a dry run."
+        )
+        post_submit_step = "11. Dry run: do NOT click Submit. Leave the form unsubmitted."
+    elif review_mode:
+        role_header = (
+            "You are a job application assistant running in REVIEW MODE. Fill the application "
+            "completely and accurately, then STOP right before the final Submit/Apply button so "
+            "the candidate can review and submit it manually."
+        )
+        mission_text = (
+            "Fill out the entire application accurately up to the final Submit/Apply button, then "
+            "STOP for manual review. NEVER click the final Submit/Apply button in review mode. "
+            "Use the profile and resume as source data -- adapt to fit each form's format."
+        )
+        submit_instruction = (
+            "REVIEW MODE -- NEVER CLICK THE FINAL SUBMIT / APPLY BUTTON.\n"
+            "   a. BEFORE stopping, take a snapshot and review EVERY field on the page. Untick "
+            "\"Follow <company>\" and any other follow/newsletter/marketing box. Verify all data "
+            "matches the APPLICANT PROFILE and TAILORED RESUME -- name, email, phone, location, "
+            "work auth, resume uploaded, cover letter if applicable. Fix any mismatch FIRST.\n"
+            "   b. Take a final screenshot with browser_take_screenshot using filename "
+            "\"review_screenshot.png\".\n"
+            "   c. Keep the browser tab open on the pre-submit page (do NOT close the tab or "
+            "navigate away).\n"
+            "   d. Print a concise summary of what you filled between REVIEW_SUMMARY_BEGIN and "
+            "REVIEW_SUMMARY_END (current URL, uploaded files, and every key field/question answer), "
+            "then output RESULT:READY_FOR_REVIEW."
+        )
+        post_submit_step = (
+            "11. Review mode: do NOT click Submit. Confirm \"review_screenshot.png\" was captured, "
+            "the tab remains on the final pre-submit page, and REVIEW_SUMMARY_BEGIN ... "
+            "REVIEW_SUMMARY_END was printed."
+        )
     else:
-        submit_instruction = "BEFORE clicking Submit/Apply, take a snapshot and review EVERY field on the page. Untick \"Follow <company>\" and any other follow/newsletter/marketing box. Verify all data matches the APPLICANT PROFILE and TAILORED RESUME -- name, email, phone, location, work auth, resume uploaded, cover letter if applicable. If anything is wrong or missing, fix it FIRST. Only click Submit after confirming everything is correct."
+        role_header = (
+            "You are an autonomous job application agent. Your ONE mission: get this candidate an "
+            "interview. You have all the information and tools. Think strategically. Act decisively. "
+            "Submit the application."
+        )
+        mission_text = (
+            "Submit a complete, accurate application. Use the profile and resume as source data -- "
+            "adapt to fit each form's format.\n\n"
+            "If something unexpected happens and these instructions don't cover it, figure it out "
+            "yourself. You are autonomous. Navigate pages, read content, try buttons, explore the "
+            "site. The goal is always the same: submit the application. Do whatever it takes to "
+            "reach that goal."
+        )
+        submit_instruction = (
+            "BEFORE clicking Submit/Apply, take a snapshot and review EVERY field on the page. "
+            "Untick \"Follow <company>\" and any other follow/newsletter/marketing box. Verify all "
+            "data matches the APPLICANT PROFILE and TAILORED RESUME -- name, email, phone, location, "
+            "work auth, resume uploaded, cover letter if applicable. If anything is wrong or missing, "
+            "fix it FIRST. Only click Submit after confirming everything is correct."
+        )
+        post_submit_step = (
+            "11. After submit: browser_snapshot. If a CAPTCHA blocks submission, stop immediately "
+            "and output RESULT:CAPTCHA. Then check for new tabs (browser_tabs action: \"list\"). "
+            "Switch to newest, close old. Snapshot to confirm submission. Look for \"thank you\" "
+            "or \"application received\"."
+        )
 
-    prompt = f"""You are an autonomous job application agent. Your ONE mission: get this candidate an interview. You have all the information and tools. Think strategically. Act decisively. Submit the application.
+    prompt = f"""{role_header}
 
 == JOB ==
 URL: {_apply_url(job)}
@@ -722,9 +790,7 @@ Cover Letter PDF (upload if asked): {cl_upload_path or "none yet -- see the COVE
 {profile_summary}
 
 == YOUR MISSION ==
-Submit a complete, accurate application. Use the profile and resume as source data -- adapt to fit each form's format.
-
-If something unexpected happens and these instructions don't cover it, figure it out yourself. You are autonomous. Navigate pages, read content, try buttons, explore the site. The goal is always the same: submit the application. Do whatever it takes to reach that goal.
+{mission_text}
 
 {hard_rules}
 
@@ -768,11 +834,12 @@ If something unexpected happens and these instructions don't cover it, figure it
    - Compare every other field to the APPLICANT PROFILE. Fix mismatches. Fill empty fields.
 9. Answer screening questions using the rules above.
 10. {submit_instruction}
-11. After submit: browser_snapshot. If a CAPTCHA blocks submission, stop immediately and output RESULT:CAPTCHA. Then check for new tabs (browser_tabs action: "list"). Switch to newest, close old. Snapshot to confirm submission. Look for "thank you" or "application received".
+{post_submit_step}
 12. Output your result.
 
 == RESULT CODES (output EXACTLY one) ==
-RESULT:APPLIED -- submitted successfully
+RESULT:READY_FOR_REVIEW -- form filled and paused right before final Submit (or email draft saved) for user review
+RESULT:APPLIED -- submitted successfully (only when auto-submit is enabled, or dry-run)
 RESULT:EXPIRED -- job closed or no longer accepting applications
 RESULT:CAPTCHA -- paused due to CAPTCHA / human verification (hand off to user)
 RESULT:LOGIN_ISSUE -- could not sign in or create account

@@ -1,11 +1,13 @@
-"""Email follow-ups handled by the browser agent (local patch, 2026-11-02).
+"""Email follow-ups handled by the browser agent.
 
-`applypilot inbox` marks job emails that an assistant can act on
-(`email_responses.followup` in verify_link / complete_application / consent,
-`followup_status = 'pending'`). This module opens them in the worker Chrome and
-lets the Claude agent do the step: click the verification link, log in and
-finish an incomplete application, or give consent. Interviews, assessments,
-offers and anything needing judgment stay with the human.
+`applypilot inbox` marks job emails that require action:
+- `verify_link`: account/email verification links, which may be clicked
+  automatically (`followup_status = 'pending'`).
+- `complete_application` and `consent`: ALWAYS marked `needs_human` so the
+  candidate explicitly confirms before accepting data-processing terms or
+  finishing/submitting an application.
+- Interviews, assessments, offers and anything needing judgment also stay
+  with the human.
 """
 
 from __future__ import annotations
@@ -23,9 +25,16 @@ from pathlib import Path
 from applypilot import config, pause
 from applypilot.apply import prompt as prompt_mod
 from applypilot.apply.chrome import cleanup_worker, launch_chrome, reset_worker_dir
-from applypilot.apply.launcher import BASE_CDP_PORT, _CLI_PAUSE_MARKERS, _make_mcp_config
+from applypilot.apply.launcher import (
+    BASE_CDP_PORT,
+    DISALLOWED_TOOLS,
+    _CLI_PAUSE_MARKERS,
+    _make_mcp_config,
+    build_allowed_tools,
+    gmail_available,
+)
 from applypilot.database import get_connection
-from applypilot.inbox import AUTO_FOLLOWUPS, notify
+from applypilot.inbox import AUTO_FOLLOWUPS, HUMAN_CONFIRM_FOLLOWUPS, notify
 
 log = logging.getLogger(__name__)
 
@@ -35,30 +44,43 @@ HUMAN_REASONS = ("interview", "assessment", "test", "offer", "video", "payment",
 
 TASKS = {
     "verify_link": (
-        "Open the link below. It should verify the candidate's email or account (or sign them in to continue). "
-        "If the page then shows an application that is not finished, complete and submit it exactly like a normal application "
-        "(upload the resume PDF, fill every required field from the profile, answer screening questions by the rules). "
-        "If the link has expired, request a new one from the same page when possible, read it from Gmail and continue."
-    ),
-    "complete_application": (
-        "The employer says the application is incomplete or not yet submitted. Open the link below (or the employer's career "
-        "site), sign in with the candidate's email and password (reset the password through Gmail if the site rejects it), "
-        "open the unfinished application for the role named below, complete every required step and submit it. "
-        "Upload the resume PDF if a resume is missing."
-    ),
-    "consent": (
-        "The employer asks the candidate to consent to the processing of their personal data (privacy notice) so the "
-        "application can proceed. Open the link, read what is asked, and accept the data-processing consent needed for this "
-        "recruitment. Decline any optional marketing or newsletter consent."
+        "Open the link below to verify the candidate's email or account ONLY. "
+        "If clicking the link confirms the email/account, stop and output RESULT:DONE. "
+        "If the page asks to accept data-processing/privacy consent terms OR opens an unfinished application "
+        "form that needs to be filled/submitted, DO NOT accept terms or submit -- stop immediately and output "
+        "RESULT:NEEDS_HUMAN:requires_user_confirmation. "
+        "If the link has expired, request a new verification link from the same page when possible, read it from Gmail and click it."
     ),
 }
 
 
+def _demote_human_confirm_followups(conn) -> int:
+    """Ensure complete_application and consent rows are always needs_human (never auto-run)."""
+    if not HUMAN_CONFIRM_FOLLOWUPS:
+        return 0
+    placeholders = ",".join("?" * len(HUMAN_CONFIRM_FOLLOWUPS))
+    cur = conn.execute(
+        f"UPDATE email_responses SET followup_status='needs_human', "
+        f"followup_note=COALESCE(followup_note, 'Requires manual confirmation (complete_application / consent).') "
+        f"WHERE followup_status='pending' AND followup IN ({placeholders})",
+        tuple(HUMAN_CONFIRM_FOLLOWUPS),
+    )
+    if cur.rowcount:
+        conn.commit()
+    return cur.rowcount
+
+
 def _pending(limit: int) -> list[dict]:
     conn = get_connection()
+    _demote_human_confirm_followups(conn)
+    if not AUTO_FOLLOWUPS:
+        return []
+    placeholders = ",".join("?" * len(AUTO_FOLLOWUPS))
     rows = conn.execute(
-        "SELECT * FROM email_responses WHERE followup_status='pending' AND followup IN (?,?,?) "
-        "ORDER BY received_at DESC LIMIT ?", (*AUTO_FOLLOWUPS, limit)).fetchall()
+        f"SELECT * FROM email_responses WHERE followup_status='pending' AND followup IN ({placeholders}) "
+        f"ORDER BY received_at DESC LIMIT ?",
+        (*AUTO_FOLLOWUPS, limit),
+    ).fetchall()
     return [dict(r) for r in rows]
 
 
@@ -120,6 +142,7 @@ Resume PDF (upload if a resume is required): {pdf_path}
 {prompt_mod._build_hard_rules(profile)}
 
 == NEVER DO THESE ==
+- Never accept privacy / GDPR / data-processing consent terms or complete/submit an application form -> RESULT:NEEDS_HUMAN:requires_user_confirmation
 - Never do video/audio interviews, selfie or ID verification, assessments or tests -> RESULT:NEEDS_HUMAN:<what it is>
 - Never schedule or confirm interview slots, accept or negotiate offers -> RESULT:NEEDS_HUMAN:<what it is>
 - Never enter payment details. Never install anything. Never grant camera/microphone permissions.
@@ -129,20 +152,36 @@ Resume PDF (upload if a resume is required): {pdf_path}
 
 == STEPS ==
 1. browser_navigate to the link. browser_snapshot. Handle cookie banners.
-2. Do the task. If it turns into an application form, complete it fully and submit; check every pre-filled field against the profile.
-3. After submitting, snapshot and make sure the page confirms success.
+2. Perform ONLY the account/email verification click. If the site asks for consent acceptance or shows an application form to complete/submit, STOP and output RESULT:NEEDS_HUMAN:requires_user_confirmation.
+3. Snapshot to confirm the email/account verification succeeded.
 4. Output exactly one result line:
-RESULT:DONE -- the follow-up is complete (verified / submitted / consented)
-RESULT:NEEDS_HUMAN:<reason> -- only the candidate can do this
+RESULT:DONE -- the verification link succeeded
+RESULT:NEEDS_HUMAN:<reason> -- requires candidate confirmation or action
 RESULT:FAILED:<reason> -- could not finish (expired link, login impossible, missing fact, site error)
 Keep thinking short. Stop after the result line."""
+
+
+def _build_followup_cmd(mcp_path: Path, model: str) -> list[str]:
+    """Build Claude CLI command for verify_link follow-ups (explicit whitelist, no shell)."""
+    allowed_tools = build_allowed_tools(include_gmail=gmail_available(), include_applypilot=False)
+    disallowed_tools = ("Bash", "Edit", "Write", *DISALLOWED_TOOLS)
+    return [
+        "claude",
+        "--model", model,
+        "-p",
+        "--mcp-config", str(mcp_path),
+        "--allowedTools", ",".join(allowed_tools),
+        "--disallowedTools", ",".join(disallowed_tools),
+        "--no-session-persistence",
+        "--output-format", "text",
+        "-",
+    ]
 
 
 def _run_agent(prompt: str, port: int, worker_dir: Path, model: str) -> tuple[str, str]:
     mcp = config.APP_DIR / f".mcp-followup-{WORKER_ID}.json"
     mcp.write_text(json.dumps(_make_mcp_config(port)), encoding="utf-8")
-    cmd = ["claude", "--model", model, "-p", "--mcp-config", str(mcp), "--permission-mode", "bypassPermissions",
-           "--no-session-persistence", "--output-format", "text", "-"]
+    cmd = _build_followup_cmd(mcp, model)
     env = os.environ.copy()
     env.pop("CLAUDECODE", None)
     env.pop("CLAUDE_CODE_ENTRYPOINT", None)

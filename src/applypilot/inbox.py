@@ -211,7 +211,8 @@ def _looks_job_related(sender: str, subject: str, body: str) -> bool:
     return bool(KEYWORDS.search(subject) or KEYWORDS.search(body[:1500]))
 
 
-AUTO_FOLLOWUPS = ("verify_link", "complete_application", "consent")
+AUTO_FOLLOWUPS = ("verify_link",)
+HUMAN_CONFIRM_FOLLOWUPS = ("complete_application", "consent")
 
 
 def _classify(sender: str, subject: str, date: str, body: str, name: str, links: list[tuple[str, str]] | None = None) -> dict:
@@ -232,7 +233,7 @@ def _classify(sender: str, subject: str, date: str, body: str, name: str, links:
         data["followup_link"] = links[idx - 1][1] if 0 < idx <= len(links) else ""
     except Exception:
         data["followup_link"] = ""
-    if data["followup"] in AUTO_FOLLOWUPS and data["category"] not in ("info_request", "other"):
+    if data["followup"] in (AUTO_FOLLOWUPS + HUMAN_CONFIRM_FOLLOWUPS) and data["category"] not in ("info_request", "other"):
         data["followup"] = "none"
     return data
 
@@ -401,7 +402,12 @@ def check_inbox(days: int = 3, label: bool = True, notify_user: bool = True, dry
                     row["followup"] = c.get("followup", "none")
                     row["followup_link"] = c.get("followup_link") or None
                     if row["followup"] in AUTO_FOLLOWUPS:
-                        row["followup_status"] = "pending"   # ApplyPilot will handle it (applypilot followups)
+                        row["followup_status"] = "pending"   # ApplyPilot handles verify_link automatically
+                    elif row["followup"] in HUMAN_CONFIRM_FOLLOWUPS:
+                        row["followup_status"] = "needs_human"
+                        row["followup_note"] = (
+                            "Requires manual confirmation (complete_application / consent)."
+                        )
                     elif row["followup"] == "optional":
                         row["handled"] = 1
                         row["followup_status"] = "skipped"
@@ -409,8 +415,13 @@ def check_inbox(days: int = 3, label: bool = True, notify_user: bool = True, dry
                     lbl, should_notify, title = CATEGORIES[row["category"]]
                     if lbl:
                         label_msg(uid, lbl)
-                    # only disturb the user for things an assistant cannot do
-                    if should_notify and notify_user and not dry_run and row["followup"] in ("human", "none"):
+                    # Notify the user for anything requiring human confirmation or judgment
+                    if (
+                        should_notify
+                        and notify_user
+                        and not dry_run
+                        and row["followup"] in ("human", "none", *HUMAN_CONFIRM_FOLLOWUPS)
+                    ):
                         who = row["company"] or parseaddr(row["sender"])[0] or parseaddr(row["sender"])[1]
                         notify(f"{title}: {who}", row["summary"] or row["subject"], sound=row["category"] in POSITIVE)
                         row["notified"] = 1

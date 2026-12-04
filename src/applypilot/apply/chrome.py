@@ -255,6 +255,13 @@ def launch_chrome(worker_id: int, port: int | None = None,
     return proc
 
 
+def detach_worker(worker_id: int) -> None:
+    """Stop tracking a worker's Chrome process so it stays open for manual review."""
+    with _chrome_lock:
+        _chrome_procs.pop(worker_id, None)
+    logger.info("[worker-%d] Chrome detached (kept open for user review)", worker_id)
+
+
 def cleanup_worker(worker_id: int, process: subprocess.Popen | None) -> None:
     """Kill a worker's Chrome instance and remove it from tracking.
 
@@ -269,10 +276,11 @@ def cleanup_worker(worker_id: int, process: subprocess.Popen | None) -> None:
     logger.info("[worker-%d] Chrome cleaned up", worker_id)
 
 
-def kill_all_chrome() -> None:
-    """Kill all Chrome instances and any port zombies.
+def kill_all_chrome(sweep_base_port: bool = True) -> None:
+    """Kill all tracked Chrome instances and their CDP ports.
 
-    Called during graceful shutdown to ensure no orphan Chrome processes.
+    Detached workers (left open for manual review) are not in `_chrome_procs`
+    and will not be killed.
     """
     with _chrome_lock:
         procs = dict(_chrome_procs)
@@ -283,8 +291,9 @@ def kill_all_chrome() -> None:
             _kill_process_tree(proc.pid)
         _kill_on_port(BASE_CDP_PORT + wid)
 
-    # Sweep base port in case of zombies
-    _kill_on_port(BASE_CDP_PORT)
+    # Sweep base port only when requested (skip when a review browser was detached)
+    if sweep_base_port:
+        _kill_on_port(BASE_CDP_PORT)
 
 
 def reset_worker_dir(worker_id: int) -> Path:
@@ -307,10 +316,7 @@ def reset_worker_dir(worker_id: int) -> Path:
 
 
 def cleanup_on_exit() -> None:
-    """Atexit handler: kill all Chrome processes and sweep CDP ports.
-
-    Register this with atexit.register() at application startup.
-    """
+    """Atexit handler: kill tracked Chrome processes (never kills detached review windows)."""
     with _chrome_lock:
         procs = dict(_chrome_procs)
         _chrome_procs.clear()
@@ -319,6 +325,3 @@ def cleanup_on_exit() -> None:
         if proc.poll() is None:
             _kill_process_tree(proc.pid)
         _kill_on_port(BASE_CDP_PORT + wid)
-
-    # Sweep base port for any orphan
-    _kill_on_port(BASE_CDP_PORT)
