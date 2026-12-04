@@ -47,3 +47,4 @@ Thumbs.db
 *.tex.log
 .venv/
 .venv/
+.venv/
