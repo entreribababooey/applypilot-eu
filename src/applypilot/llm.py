@@ -11,6 +11,7 @@ LLM_MODEL env var overrides the model name for any provider.
 
 import logging
 import os
+import re
 import time
 
 import httpx
@@ -75,6 +76,17 @@ _RATE_LIMIT_BASE_WAIT = 10
 
 _GEMINI_COMPAT_BASE = "https://generativelanguage.googleapis.com/v1beta/openai"
 _GEMINI_NATIVE_BASE = "https://generativelanguage.googleapis.com/v1beta"
+_MIN_THINKING_MAX_TOKENS = 8192
+_NATIVE_THINKING_BUDGET_LOW = 1024
+
+
+def _is_gemini3_or_later(model: str) -> bool:
+    """True for Gemini 3.x+ models, which use thinkingLevel instead of thinkingBudget."""
+    return bool(re.search(r"gemini-(?:[3-9]|\d{2,})(?:[.-]|$)", (model or "").lower()))
+
+
+class TruncatedResponseError(RuntimeError):
+    """Raised when the LLM stops due to max_tokens (finish_reason='length' / 'MAX_TOKENS')."""
 
 
 class LLMClient:
@@ -97,6 +109,9 @@ class LLMClient:
         self._is_openai: bool = base_url.startswith("https://api.openai.com")
         # Set once a model rejects the temperature parameter (OpenAI reasoning models).
         self._no_temperature: bool = False
+        # Set once Gemini compat rejects reasoning_effort or native rejects thinkingConfig.
+        self._no_reasoning_effort: bool = False
+        self._no_thinking_config: bool = False
 
     # -- Native Gemini API --------------------------------------------------
 
@@ -128,12 +143,20 @@ class LLMClient:
                 # Gemini uses "model" instead of "assistant"
                 contents.append({"role": "model", "parts": [{"text": text}]})
 
+        effective_max_tokens = max(max_tokens, _MIN_THINKING_MAX_TOKENS)
+        generation_config: dict = {
+            "temperature": temperature,
+            "maxOutputTokens": effective_max_tokens,
+        }
+        if not self._no_thinking_config:
+            if _is_gemini3_or_later(self.model):
+                generation_config["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            else:
+                generation_config["thinkingConfig"] = {"thinkingBudget": _NATIVE_THINKING_BUDGET_LOW}
+
         payload: dict = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max_tokens,
-            },
+            "generationConfig": generation_config,
         }
         if system_parts:
             payload["systemInstruction"] = {"parts": system_parts}
@@ -145,9 +168,38 @@ class LLMClient:
             headers={"Content-Type": "application/json"},
             params={"key": self.api_key},
         )
+        if (
+            resp.status_code == 400
+            and not self._no_thinking_config
+            and "thinkingConfig" in generation_config
+        ):
+            log.info(
+                "Gemini native API rejected thinkingConfig for '%s' (HTTP 400); retrying without it.",
+                self.model,
+            )
+            self._no_thinking_config = True
+            return self._chat_native_gemini(messages, temperature, max_tokens)
+
         resp.raise_for_status()
         data = resp.json()
-        return data["candidates"][0]["content"]["parts"][0]["text"]
+        candidate = data["candidates"][0]
+        finish_reason = candidate.get("finishReason")
+        if finish_reason == "MAX_TOKENS":
+            log.warning(
+                "LLM response truncated (finishReason=MAX_TOKENS) for model '%s' "
+                "(requested max_tokens=%d, effective maxOutputTokens=%d).",
+                self.model,
+                max_tokens,
+                effective_max_tokens,
+            )
+            raise TruncatedResponseError(
+                f"LLM response truncated (finishReason=MAX_TOKENS) for model '{self.model}'"
+            )
+        parts = (candidate.get("content") or {}).get("parts") or []
+        text_parts = [p.get("text", "") for p in parts if not p.get("thought") and p.get("text")]
+        if text_parts:
+            return "".join(text_parts)
+        return parts[0].get("text", "") if parts else ""
 
     # -- OpenAI-compat API --------------------------------------------------
 
@@ -167,7 +219,12 @@ class LLMClient:
             payload["temperature"] = temperature
         if self._is_openai:
             # Newer OpenAI models reject max_tokens; the budget also covers reasoning tokens.
-            payload["max_completion_tokens"] = max(max_tokens, 8192)
+            payload["max_completion_tokens"] = max(max_tokens, _MIN_THINKING_MAX_TOKENS)
+        elif self._is_gemini:
+            # Gemini thinking models count thought tokens against max_tokens.
+            payload["max_tokens"] = max(max_tokens, _MIN_THINKING_MAX_TOKENS)
+            if not self._no_reasoning_effort:
+                payload["reasoning_effort"] = "low"
         else:
             payload["max_tokens"] = max_tokens
 
@@ -188,19 +245,43 @@ class LLMClient:
             self._no_temperature = True
             return self._chat_compat(messages, temperature, max_tokens)
 
+        if (
+            resp.status_code == 400
+            and self._is_gemini
+            and not self._no_reasoning_effort
+            and "reasoning_effort" in payload
+        ):
+            log.info(
+                "Gemini compat rejected reasoning_effort for '%s' (HTTP 400); retrying without it.",
+                self.model,
+            )
+            self._no_reasoning_effort = True
+            return self._chat_compat(messages, temperature, max_tokens)
+
         # 403 on Gemini compat = model not available on compat layer.
         # Raise a specific sentinel so chat() can switch to native API.
         if resp.status_code == 403 and self._is_gemini:
             raise _GeminiCompatForbidden(resp)
 
-        return self._handle_compat_response(resp)
+        return self._handle_compat_response(resp, max_tokens=max_tokens)
 
-    @staticmethod
-    def _handle_compat_response(resp: httpx.Response) -> str:
+    def _handle_compat_response(self, resp: httpx.Response, max_tokens: int = 0) -> str:
         resp.raise_for_status()
         data = resp.json()
         _record_usage(data)
-        return data["choices"][0]["message"].get("content") or ""
+        choice = data["choices"][0]
+        finish_reason = choice.get("finish_reason")
+        if finish_reason == "length":
+            log.warning(
+                "LLM response truncated (finish_reason=length) for model '%s' "
+                "(requested max_tokens=%d).",
+                self.model,
+                max_tokens,
+            )
+            raise TruncatedResponseError(
+                f"LLM response truncated (finish_reason=length) for model '{self.model}'"
+            )
+        return choice["message"].get("content") or ""
 
     # -- public API ---------------------------------------------------------
 
