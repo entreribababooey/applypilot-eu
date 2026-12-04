@@ -46,3 +46,4 @@ Thumbs.db
 .nightly*
 *.tex.log
 .venv/
+.venv/
