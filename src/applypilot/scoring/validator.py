@@ -72,24 +72,76 @@ COVER_LETTER_TELLS: list[str] = [
 COVER_TARGET_WORDS: tuple[int, int] = (280, 360)   # what the prompt asks for
 COVER_HARD_WORDS: tuple[int, int] = (220, 430)     # outside this a strict-mode letter is rejected
 
-# Known fabrication markers: completely unrelated tools/languages.
-# Reasonable stretches (K8s, Terraform, Redis, Kafka etc.) are ALLOWED.
+# Hard lies: certifications cannot be stretched. Only exact certification names
+# listed in profile.skills_boundary.certifications are exempted during scanning.
+CERTIFICATION_WATCHLIST: set[str] = {
+    "certified", "certification", "pmp", "scrum master",
+    "aws certified", "azure certified", "gcp certified",
+    "cka", "ckad", "istqb", "cissp", "comptia",
+}
+
+# Catalog of commonly hallucinated languages, frameworks, tools and certifications.
+# At runtime, `build_fabrication_watchlist(profile, original_text)` subtracts every
+# non-certification skill already present in profile.json's `skills_boundary` or in
+# the base CV; certification terms stay active and only exact entries listed in
+# `profile.skills_boundary.certifications` are exempted.
 FABRICATION_WATCHLIST: set[str] = {
-    # Languages with zero relation to the candidate's stack
+    # Programming languages
     "c#", "c++", "golang", "rust", "ruby",
-    "kotlin", "swift", "scala", "matlab",
-    # Frameworks for wrong languages
-    "spring", "django", "rails", "angular", "vue", "svelte",
-    # Hard lies: certifications can't be stretched
-    "certif", "certified", "pmp", "scrum master", "aws certified",
+    "kotlin", "swift", "scala", "matlab", "php", "perl", "elixir", "haskell",
+    # Web / application frameworks
+    "spring", "spring boot", "django", "rails", "ruby on rails",
+    "angular", "vue", "vue.js", "svelte", "laravel", "symfony", ".net", "asp.net",
+    # Cloud / DevOps / Data / ML tools often hallucinated by LLMs
+    "kubernetes", "terraform", "ansible", "jenkins", "kafka", "spark", "pyspark",
+    "hadoop", "airflow", "dbt", "snowflake", "databricks", "bigquery", "redshift",
+    "tensorflow", "pytorch", "keras", "mlflow", "kubeflow", "langchain",
+    "tableau", "power bi", "looker", "qlik", "sap", "salesforce",
+    "selenium", "cypress", "playwright",
+    *CERTIFICATION_WATCHLIST,
 }
 
 REQUIRED_SECTIONS: set[str] = {"SUMMARY", "TECHNICAL SKILLS", "EXPERIENCE", "PROJECTS", "EDUCATION"}
+
+# Section heading variants accepted in English and French resumes.
+SECTION_VARIANTS: dict[str, list[str]] = {
+    "SUMMARY": [
+        "summary", "professional summary", "profile",
+        "profil", "profil professionnel", "résumé", "resume", "à propos",
+    ],
+    "TECHNICAL SKILLS": [
+        "technical skills", "skills", "tech stack", "core skills", "technologies",
+        "compétences", "compétences techniques", "competences", "competences techniques",
+    ],
+    "EXPERIENCE": [
+        "experience", "work experience", "professional experience",
+        "expérience", "expériences", "expérience professionnelle", "expériences professionnelles",
+        "experience professionnelle", "experiences professionnelles",
+    ],
+    "PROJECTS": [
+        "projects", "personal projects", "key projects", "selected projects",
+        "projets", "projets personnels", "projets académiques", "projets clés",
+    ],
+    "EDUCATION": [
+        "education", "academic background",
+        "formation", "formations", "études", "etudes", "parcours académique",
+    ],
+}
+
+_ALL_HEADING_LOWER: set[str] = {v for variants in SECTION_VARIANTS.values() for v in variants}
+_ALL_CAPS_HEADING_RE = re.compile(r"^[A-ZÀ-ÝŒ][A-ZÀ-ÝŒ &'’/-]{3,}$")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────
 
 _NUM_RE = re.compile(r"\d+(?:[.,]\d+)?")
+
+
+def _term_in_text(term: str, text_lower: str) -> bool:
+    """Whole-token match for a technical term (handles symbols like c++, c#, .net)."""
+    if not term or not text_lower:
+        return False
+    return re.search(rf"(?<![a-z0-9_+#.]){re.escape(term)}(?![a-z0-9_+#])", text_lower) is not None
 
 
 def _numbers_in(text: str) -> set[str]:
@@ -137,14 +189,112 @@ def find_unknown_skills(skills, allowed: set[str], original_text: str) -> list[s
 
 def _build_skills_set(profile: dict) -> set[str]:
     """Build the set of allowed skills from the profile's skills_boundary."""
-    boundary = profile.get("skills_boundary", {})
+    boundary = (profile or {}).get("skills_boundary", {})
     allowed: set[str] = set()
-    for category in boundary.values():
-        if isinstance(category, list):
-            allowed.update(s.lower().strip() for s in category)
-        elif isinstance(category, set):
-            allowed.update(s.lower().strip() for s in category)
+    for key, category in boundary.items():
+        if key == "forbidden_skills":
+            continue
+        if isinstance(category, (list, set, tuple)):
+            allowed.update(str(s).lower().strip() for s in category if str(s).strip())
     return allowed
+
+
+def _allowed_certifications(profile: dict | None) -> list[str]:
+    """Exact certification names listed in profile.skills_boundary.certifications (longest first)."""
+    boundary = (profile or {}).get("skills_boundary") or {}
+    raw = boundary.get("certifications")
+    if not isinstance(raw, (list, set, tuple)):
+        return []
+    certs = [str(c).strip().lower() for c in raw if str(c).strip()]
+    return sorted(set(certs), key=len, reverse=True)
+
+
+def _strip_allowed_certifications(text_lower: str, profile: dict | None, original_text: str = "") -> str:
+    """Mask exact listed certifications from `text_lower` so only unlisted ones can trigger alerts.
+
+    Also preserves a pre-existing `certification:` skill label line if it already appeared in
+    `original_text` (e.g. `Certification: AWS Certified Cloud Practitioner`).
+    """
+    masked = text_lower
+    for cert in _allowed_certifications(profile):
+        masked = re.sub(rf"(?<![a-z0-9_+#.]){re.escape(cert)}(?![a-z0-9_+#])", " ", masked)
+    if original_text and re.search(r"(?m)^\s*certification\s*:", original_text.lower()):
+        masked = re.sub(r"(?m)^\s*certification\s*:", " :", masked)
+    return masked
+
+
+def build_fabrication_watchlist(profile: dict | None, original_text: str = "") -> set[str]:
+    """Dynamically build the fabrication blacklist from profile.json's allowed skills.
+
+    Starts from FABRICATION_WATCHLIST (plus any explicit `forbidden_skills` in the
+    profile) and removes every non-certification term covered by `profile.skills_boundary`
+    or already present in `original_text` (the base CV).
+
+    Certification markers (`certified`, `certification`, specific cert names) stay in the
+    watchlist; only exact certification names listed in `profile.skills_boundary.certifications`
+    are exempted when scanning text via `find_watchlist_hits`.
+    """
+    prof = profile or {}
+    boundary = prof.get("skills_boundary") or {}
+    scoring = prof.get("scoring") or {}
+
+    candidates: set[str] = {t.lower().strip() for t in FABRICATION_WATCHLIST if t}
+    for extra in (boundary.get("forbidden_skills"), scoring.get("forbidden_skills")):
+        if isinstance(extra, (list, set, tuple)):
+            candidates.update(str(s).lower().strip() for s in extra if str(s).strip())
+
+    allowed = _build_skills_set(prof)
+    allowed_blob = " | ".join(sorted(allowed))
+    orig_lower = (original_text or "").lower()
+
+    watchlist: set[str] = set()
+    for term in candidates:
+        if term in CERTIFICATION_WATCHLIST:
+            # Never globally exempt certification markers; exact listed cert names are
+            # masked out in `find_watchlist_hits` instead.
+            watchlist.add(term)
+            continue
+        if term in allowed or _term_in_text(term, allowed_blob) or _term_in_text(term, orig_lower):
+            continue
+        watchlist.add(term)
+    return watchlist
+
+
+def find_watchlist_hits(text: str, profile: dict | None, original_text: str = "") -> list[str]:
+    """Return sorted fabrication-watchlist terms found in `text` that are not allowed."""
+    if not text:
+        return []
+    text_lower = text.lower()
+    cert_scan_text = _strip_allowed_certifications(text_lower, profile, original_text=original_text)
+    watchlist = build_fabrication_watchlist(profile, original_text=original_text)
+    hits: list[str] = []
+    for term in watchlist:
+        target = cert_scan_text if term in CERTIFICATION_WATCHLIST else text_lower
+        if _term_in_text(term, target):
+            hits.append(term)
+    return sorted(hits)
+
+
+def _extract_skills_block(text: str) -> str:
+    """Extract the skills section text (supports English and French headings, any position)."""
+    skills_headers = set(SECTION_VARIANTS["TECHNICAL SKILLS"])
+    lines = text.splitlines()
+    collecting = False
+    collected: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        low = stripped.lower().rstrip(":")
+        if not collecting:
+            if low in skills_headers:
+                collecting = True
+            continue
+        if stripped and (
+            low in _ALL_HEADING_LOWER
+            or (_ALL_CAPS_HEADING_RE.match(stripped) and not stripped.startswith("-"))
+        ):
+            break
+        collected.append(line)
+    return "\n".join(collected)
 
 
 def sanitize_text(text: str) -> str:
@@ -158,16 +308,19 @@ def sanitize_text(text: str) -> str:
 
 # ── JSON Field Validation ─────────────────────────────────────────────────
 
-def validate_json_fields(data: dict, profile: dict, mode: str = "normal") -> dict:
+def validate_json_fields(
+    data: dict, profile: dict, mode: str = "normal", original_text: str = "",
+) -> dict:
     """Validate individual JSON fields from an LLM-generated tailored resume.
 
     Args:
-        data:    Parsed JSON from the LLM (title, summary, skills, experience, projects, education).
-        profile: User profile dict from load_profile().
-        mode:    Validation strictness — "strict", "normal", or "lenient".
-                 strict  → banned words are errors (trigger retries)
-                 normal  → banned words are warnings (no retry)
-                 lenient → banned words ignored entirely
+        data:          Parsed JSON from the LLM (title, summary, skills, experience, projects, education).
+        profile:       User profile dict from load_profile().
+        mode:          Validation strictness — "strict", "normal", or "lenient".
+                       strict  → banned words are errors (trigger retries)
+                       normal  → banned words are warnings (no retry)
+                       lenient → banned words ignored entirely
+        original_text: Optional base resume text for dynamic fabrication checks.
 
     Returns:
         {"passed": bool, "errors": list[str], "warnings": list[str]}
@@ -187,14 +340,15 @@ def validate_json_fields(data: dict, profile: dict, mode: str = "normal") -> dic
     # Collect all text for bulk checks
     all_text_parts: list[str] = [data["summary"]]
 
-    # Skills: check for fabrication (always enforced)
+    # Skills: check against dynamic fabrication watchlist (always enforced)
     if isinstance(data["skills"], dict):
-        skills_text = " ".join(str(v) for v in data["skills"].values()).lower()
-        for fake in FABRICATION_WATCHLIST:
-            if len(fake) <= 2:
-                continue
-            if fake in skills_text:
-                errors.append(f"Fabricated skill: '{fake}'")
+        skills_text = " ".join(str(v) for v in data["skills"].values())
+        for fake in find_watchlist_hits(skills_text, profile, original_text=original_text):
+            errors.append(f"Fabricated skill: '{fake}'")
+        if original_text:
+            unknown = find_unknown_skills(data["skills"], _build_skills_set(profile), original_text)
+            if unknown:
+                errors.append("Skills not in the base resume: " + ", ".join(unknown[:8]))
 
     # Experience: preserved companies must be present (always enforced)
     resume_facts = profile.get("resume_facts", {})
@@ -266,15 +420,8 @@ def validate_tailored_resume(text: str, profile: dict, original_text: str = "") 
     personal = profile.get("personal", {})
     resume_facts = profile.get("resume_facts", {})
 
-    # 1. Check required sections exist (flexible matching)
-    section_variants: dict[str, list[str]] = {
-        "SUMMARY": ["summary", "professional summary", "profile"],
-        "TECHNICAL SKILLS": ["technical skills", "skills", "tech stack", "core skills", "technologies"],
-        "EXPERIENCE": ["experience", "work experience", "professional experience"],
-        "PROJECTS": ["projects", "personal projects", "key projects", "selected projects"],
-        "EDUCATION": ["education", "academic background"],
-    }
-    for section, variants in section_variants.items():
+    # 1. Check required sections exist (English and French heading variants)
+    for section, variants in SECTION_VARIANTS.items():
         if not any(v in text_lower for v in variants):
             errors.append(f"Missing required section: {section} (or variant)")
 
@@ -306,25 +453,16 @@ def validate_tailored_resume(text: str, profile: dict, original_text: str = "") 
     if phone and phone not in text:
         warnings.append("Phone missing -- will be injected")
 
-    # 7. Scan TECHNICAL SKILLS section for fabricated tools
-    skills_start = text_lower.find("technical skills")
-    skills_end = text_lower.find("experience", skills_start) if skills_start != -1 else -1
-    if skills_start != -1 and skills_end != -1:
-        skills_block = text_lower[skills_start:skills_end]
-        for fake in FABRICATION_WATCHLIST:
-            if len(fake) <= 2:
-                continue
-            if fake in skills_block:
-                errors.append(f"FABRICATED SKILL in Technical Skills: '{fake}'")
+    # 7. Scan skills section for fabricated tools (supports English & French headings, any position)
+    skills_block = _extract_skills_block(text)
+    if skills_block:
+        for fake in find_watchlist_hits(skills_block, profile, original_text=original_text):
+            errors.append(f"FABRICATED SKILL in Technical Skills: '{fake}'")
 
-    # 8. Scan full document for fabrication watchlist items not in original
+    # 8. Scan full document for dynamic fabrication watchlist items not in profile / original
     if original_text:
-        original_lower = original_text.lower()
-        for fake in FABRICATION_WATCHLIST:
-            if len(fake) <= 2:
-                continue
-            if fake in text_lower and fake not in original_lower:
-                warnings.append(f"New tool/skill appeared: '{fake}' (not in original)")
+        for fake in find_watchlist_hits(text, profile, original_text=original_text):
+            warnings.append(f"New tool/skill appeared: '{fake}' (not in original)")
 
     # 9. Em dashes (should be auto-fixed by sanitize_text, but safety net)
     if "\u2014" in text or "\u2013" in text:
@@ -340,13 +478,12 @@ def validate_tailored_resume(text: str, profile: dict, original_text: str = "") 
     if found_leaks:
         errors.append(f"LLM self-talk: '{found_leaks[0]}'")
 
-    # 12. Duplicate section detection
-    for section_name in ["summary", "experience", "education", "projects"]:
-        count = text_lower.count(f"\n{section_name}\n") + text_lower.count(f"\n{section_name} \n")
-        if text_lower.startswith(f"{section_name}\n"):
-            count += 1
+    # 12. Duplicate section detection (English and French headings)
+    heading_lines = [line.strip().lower() for line in text.splitlines() if line.strip()]
+    for section, variants in SECTION_VARIANTS.items():
+        count = sum(1 for h in heading_lines if h in variants)
         if count > 1:
-            errors.append(f"Section '{section_name}' appears {count} times.")
+            errors.append(f"Section '{section}' appears {count} times.")
 
     return {
         "passed": len(errors) == 0,

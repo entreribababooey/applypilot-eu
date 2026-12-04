@@ -21,7 +21,8 @@ from applypilot.lang import DEFAULT_LANG, LANG_NAMES
 from applypilot.llm import get_client
 from applypilot.location import localize_resume_header, resolve_candidate_location
 from applypilot.scoring.validator import (
-    BANNED_WORDS, LLM_LEAK_PHRASES, _build_skills_set, find_new_numbers, find_unknown_skills, sanitize_text,
+    BANNED_WORDS, LLM_LEAK_PHRASES, _build_skills_set, find_new_numbers, find_unknown_skills,
+    find_watchlist_hits, sanitize_text,
 )
 
 log = logging.getLogger(__name__)
@@ -129,15 +130,59 @@ def check_structure(base: dict, new: dict) -> tuple[list[str], int]:
     return errors, reworded
 
 
+def _target_titles(profile: dict) -> list[str]:
+    """Read target job titles from profile.json (scoring.target_roles -> experience -> personal)."""
+    prof = profile or {}
+    scoring = prof.get("scoring") or {}
+    exp = prof.get("experience") or {}
+    personal = prof.get("personal") or {}
+
+    raw_sources = (
+        scoring.get("target_roles"),
+        exp.get("target_roles"),
+        exp.get("target_role"),
+        exp.get("current_title"),
+        personal.get("current_job_title"),
+    )
+    titles: list[str] = []
+    seen: set[str] = set()
+    for src in raw_sources:
+        if not src:
+            continue
+        items = src if isinstance(src, (list, tuple)) else [s.strip() for s in str(src).split(",")]
+        for item in items:
+            cleaned = str(item).strip()
+            if cleaned and cleaned.lower() not in seen:
+                seen.add(cleaned.lower())
+                titles.append(cleaned)
+        if titles and src is scoring.get("target_roles"):
+            break
+    return titles
+
+
 def _edit_prompt(profile: dict, lang: str, banned: str) -> str:
     name = profile.get("personal", {}).get("full_name", "the candidate")
+    titles = _target_titles(profile)
+    if titles:
+        title_rule = (
+            f"1. Line 2, the title under the name: use the posting's role wording when it matches the candidate's "
+            f"real work and target roles ({', '.join(titles)}). Never add Senior, Lead, Staff, Principal, Manager "
+            f"or any seniority the base CV does not have. If the posting does not align with these target roles, "
+            f"keep the base title."
+        )
+    else:
+        title_rule = (
+            "1. Line 2, the title under the name: use the posting's role wording only when it matches the candidate's "
+            "real work in the base CV. Never add Senior, Lead, Staff, Principal, Manager or any seniority the base CV "
+            "does not have. Otherwise keep the base title."
+        )
     return f"""You tailor {name}'s CV for one job by EDITING the base CV text. Return the complete CV in EXACTLY the same format (same lines, same order, same markers) and change text ONLY where this job needs it. The CV is written in {LANG_NAMES.get(lang, 'English')}; keep that language.
 
 YOU MAY CHANGE
-1. Line 2, the title under the name: use the posting's role wording when it matches the candidate's real work (QA Engineer, QA Automation Engineer, Test Automation Engineer, SDET, Software Tester, Test Analyst...). Never add Senior, Lead, Staff, Principal, Manager or any seniority the base CV does not have. If the posting is not a QA/testing role, keep the base title.
+{title_rule}
 2. The paragraph under the first heading (the profile): rewrite it for this job in 2-4 sentences. Every claim must be backed by a bullet in the base CV. Keep the sentence about relocation/remote if the base has one.
 3. Order only: bullets inside a job, the order of projects, the order of items inside a skills category (the posting's must-haves first).
-4. The wording of at most {MAX_REWORDED_BULLETS} bullets, and only where the posting's vocabulary or emphasis makes it necessary (for example the posting says "acceptance testing" and the bullet says "UAT"). Same facts, same numbers, same tools, similar length. Keep the **bold** markers on phrases that remain.
+4. The wording of at most {MAX_REWORDED_BULLETS} bullets, and only where the posting's vocabulary or emphasis makes it necessary (for example aligning a synonym or acronym to match the posting's wording). Same facts, same numbers, same tools, similar length. Keep the **bold** markers on phrases that remain.
 
 EVERYTHING ELSE STAYS BYTE-FOR-BYTE IDENTICAL: the name line, the contact line, every section heading, every "A | B | C | D" entry line (employers, roles, locations, dates, schools, degrees, project names, tech lists), the skills labels and their items, the number of bullets under each entry, the bold markers. Never add or drop a bullet, skill, tool, number, certification or project. Never invent anything.
 
@@ -205,6 +250,9 @@ def tailor_resume_edit(resume_text: str, job: dict, profile: dict, max_retries: 
             unknown = find_unknown_skills(skills, _build_skills_set(profile), plain(base)) if skills else []
             if unknown:
                 errors.append("Skills not in the base CV: " + ", ".join(unknown[:8]) + ". Remove them.")
+            fabricated = find_watchlist_hits(plain(text), profile, original_text=plain(base))
+            if fabricated:
+                errors.append("Fabricated skills/certifications not in the base CV: " + ", ".join(fabricated[:8]) + ". Remove them.")
         low = plain(text).lower()
         banned_hits = [w for w in BANNED_WORDS if re.search(r"\b" + re.escape(w) + r"\b", low)
                        and not re.search(r"\b" + re.escape(w) + r"\b", plain(base).lower())]

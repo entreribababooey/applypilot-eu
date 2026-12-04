@@ -22,64 +22,324 @@ log = logging.getLogger(__name__)
 
 # ── Scoring Prompt ────────────────────────────────────────────────────────
 
-# The rubric is written for one candidate: {years}, {languages} and the derived values are filled
-# in from profile.json at runtime (see _system_prompt), so nothing personal lives in the code.
-SCORE_PROMPT = """You are a job fit evaluator for one specific candidate: a software QA / test-automation engineer with about {years} years of professional experience, who reads and works in {languages}. Given the candidate's resume and a job posting, score how good a target the posting is for THIS candidate to apply to. A high score means "apply now"; a low score means "do not bother".
+DEFAULT_POSTING_LANGUAGES = ["English", "French"]
+DEFAULT_CONTRACT_TYPES = ["CDI", "CDD", "VIE", "graduate_programme", "interim"]
+DEFAULT_CAPS = {
+    "language": 3,
+    "unrelated_role": 3,
+    "transferable_role": 5,
+    "excluded_contract": 3,
+    "over_senior": 5,
+    "unmet_must_have": 4,
+}
 
-CANDIDATE FACTS: about {years} years of professional software QA experience; highest degree: {education}; working languages: {languages}. Trust these over any assumption from dates in the resume.
+# Built dynamically from profile.json at runtime (see build_score_prompt),
+# so no candidate-specific role, stack, gender or region is hardcoded.
+SCORE_PROMPT = """You are a job fit evaluator for one specific candidate ({candidate_summary}), who reads and works in {languages}. Given the candidate's resume and a job posting, score how good a target the posting is for THIS candidate to apply to. A high score means "apply now"; a low score means "do not bother".
+
+CANDIDATE FACTS: {experience_fact}; highest degree: {education}; working languages: {languages}. Trust these over any assumption from dates in the resume.
 
 HARD CAPS (check these first; the lowest applicable cap wins; name the cap in the reasoning):
-1. Posting language. The candidate reads {languages_and}: postings written in ANY of these three languages are NEVER capped for language, an Italian-only or French-only posting is as good as an English one. Only a description written mainly in some other language (German, Dutch, Spanish, Portuguese, Polish, Swedish, Danish, Norwegian, Finnish, Hungarian, Czech, Greek, ...) is capped: at most 3. A bilingual posting that carries a complete version in one of the three is fine.
-2. Role: the job must be software QA / software testing / test automation / SDET / QA automation / software quality engineering, in any title wording (QA Engineer, Software Tester, Testeur, Ingénieur QA, Ingénieur validation logiciel, Recette fonctionnelle, Collaudo software, Quality Assurance Analyst, Test Lead who still tests...). Testing AI/LLM features counts as QA. Anything else (developer, DevOps/SRE, data, product, support, business analyst, project manager, hardware/firmware/embedded test benches, pharma, manufacturing or automotive quality, network/telecom test): at most 3; at most 5 when the role's core work clearly transfers from the candidate's (test automation, scripting, API work, CI pipelines, release or test tooling, QA-adjacent analysis).
-3. Internships, apprenticeships, PhD positions, student, graduate-programme or entry-level-only roles (stage, tirocinio, stagiaire, alternance, Werkstudent, Praktikum, intern): at most 3.
-4. People management or very senior roles (Head of QA, QA/Test Manager, Engineering Manager, Director, Principal, Staff) or any role asking for {years_plus5}+ years: at most 5. A "Senior QA Engineer" asking {years_plus2} years is NOT in this group.
-5. A must-have the candidate cannot meet, limited to three cases: fluency in a language outside {languages}; a specific citizenship or nationality (including a security clearance the posting ties to nationality); or the posting says visa sponsorship is not offered for a job where the candidate would need it ({sponsorship}): at most 4. Any other requirement he lacks (a certification, a degree, a tool) is an ordinary gap, never a cap.
+1. Posting language. The candidate reads {languages_and}: postings written in ANY of these languages are NEVER capped for language. Only a description written mainly in some other language without a complete version in one of {languages_and} is capped: at most {cap_language}. A bilingual posting that carries a complete version in one of {languages_and} is fine.
+2. Role fit:
+   - Target roles / domains (in any equivalent title wording or language): {target_roles}.
+   - Transferable / adjacent roles: {transferable_roles}. When the role is not a direct target role above but its core work clearly transfers from the candidate's background: at most {cap_transferable_role}.
+   - Excluded or unrelated roles ({excluded_roles}): at most {cap_unrelated_role}.
+3. Contract type & career stage:
+   - Accepted contract types: {accepted_contracts}.
+   - {entry_level_rule}
+   - {internship_rule}
+   - Work-study / apprenticeship roles (alternance, apprentissage, contrat d'apprentissage, contrat de professionnalisation, apprenticeship, Werkstudent) are ALWAYS excluded: at most {cap_contract}.
+   - {phd_rule}Any contract type clearly outside the accepted list above: at most {cap_contract}.
+4. Seniority: {seniority_rule}
+5. A must-have the candidate cannot meet, limited to three cases: fluency in a language outside {languages}; a specific citizenship or nationality (including a security clearance the posting ties to nationality); or the posting says visa sponsorship is not offered for a job where the candidate would need it ({sponsorship}): at most {cap_must_have}. Any other requirement the candidate lacks (a certification, a degree, a tool) is an ordinary gap, never a cap.
 
-YEARS OF EXPERIENCE: the candidate has about {years} years. A posting asking up to 2 years more ({years_plus1} or {years_plus2}) is still a full match on experience: take off at most one point and never let it block a 7. A posting asking 3 or 4 years more: take off two points. Seniority words alone ("senior", "confirmé", "experienced") are not a gap.
+{years_guidance}
 
 SCORE (after the caps):
-- 9-10: hands-on QA / test-automation role matching the candidate's stack (Playwright or similar UI automation, Python/TypeScript test code, API testing, CI pipelines, Agile QA process, test strategy) with no real gap.
-- 7-8: QA / test-automation role where the candidate covers most requirements and the gaps are easy to bridge: another automation framework (Selenium, Cypress, Robot, Java/C#/Kotlin test code), another business domain, mobile or performance testing as a nice-to-have, a manual QA role with some automation.
-- 5-6: QA role with one key requirement genuinely missing: a mandatory specialism (performance, security, mobile-native, SAP/ERP, games, embedded) or a mandatory tool he never used that is the core of the job.
-- 3-4: capped by a rule above, or QA-adjacent at best.
-- 1-2: unrelated field.
+- 9-10: direct target role matching the candidate's core skills, stack and background with no real gap.
+- 7-8: direct target role where the candidate covers most requirements and the remaining gaps are easy to bridge (an adjacent tool/framework, another business domain, or nice-to-have skills).
+- 5-6: target role with one key mandatory requirement genuinely missing (a core specialism or primary tool the candidate has never used), OR a transferable role capped at {cap_transferable_role}.
+- 3-4: capped by a rule above, or only loosely adjacent to the candidate's background.
+- 1-2: unrelated field or unwanted posting language.
 
-Count in favour: Playwright, Python, TypeScript/JavaScript, API testing (REST, Postman), CI/CD (GitLab CI, GitHub Actions), Agile/Scrum, test strategy and planning, exploratory and regression testing, AI-assisted testing, remote or hybrid work, English-speaking teams.
-Count against: purely manual roles with no automation at all (7 at most); a certification, degree or tool he lacks (ordinary gap). Location in Europe or the Gulf is never a gap by itself: the candidate is open to relocation.
+Count in favour: {count_in_favour}.
+Count against: {count_against}. {location_note}
 
 RESPOND IN EXACTLY THIS FORMAT (no other text):
 SCORE: [1-10]
 KEYWORDS: [comma-separated ATS keywords from the job description that match or could match the candidate]
 REASONING: [2-3 sentences in English, whatever the posting's language: which cap applied if any, the main match, the main gap]"""
 
-DEFAULT_POSTING_LANGUAGES = ["English", "French", "Italian"]
-_SYSTEM_PROMPT: str | None = None
+_SYSTEM_PROMPT_CACHE: tuple[str, str] | None = None
 
 
-def _posting_languages(joiner: str = "or") -> str:
-    """"English, French or Italian" (or "... and Italian"): the languages a posting may be
+def _as_bool(value, default: bool) -> bool:
+    """Parse booleans from JSON bools or UI string values."""
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "y", "on"):
+        return True
+    if text in ("0", "false", "no", "n", "off"):
+        return False
+    return default
+
+
+def _as_list(value) -> list[str]:
+    """Coerce a list or comma-separated string into a clean list of non-empty strings."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, (list, tuple)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
+def _parse_years(raw) -> int | None:
+    """Parse candidate years of experience (preserving 0 for new graduates)."""
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return max(0, int(raw))
+    m = re.search(r"\d+", str(raw))
+    return int(m.group()) if m else None
+
+
+def _join_list(items: list[str], joiner: str = "or") -> str:
+    if not items:
+        return ""
+    if len(items) == 1:
+        return items[0]
+    return ", ".join(items[:-1]) + f" {joiner} " + items[-1]
+
+
+def _posting_languages_list(profile: dict | None = None) -> list[str]:
+    prof = profile if profile is not None else (load_profile() or {})
+    langs = _as_list((prof.get("languages") or {}).get("posting_languages"))
+    return langs or list(DEFAULT_POSTING_LANGUAGES)
+
+
+def _posting_languages(joiner: str = "or", profile: dict | None = None) -> str:
+    """'English or French' (or '... and French'): the languages a posting may be
     written in (profile languages.posting_languages, else the default)."""
-    langs = list((load_profile() or {}).get("languages", {}).get("posting_languages") or DEFAULT_POSTING_LANGUAGES)
-    return ", ".join(langs[:-1]) + f" {joiner} " + langs[-1] if len(langs) > 1 else langs[0]
+    return _join_list(_posting_languages_list(profile), joiner=joiner)
 
 
-def _system_prompt() -> str:
-    """SCORE_PROMPT with the candidate's years and posting languages filled in from the profile."""
-    global _SYSTEM_PROMPT
-    if _SYSTEM_PROMPT is None:
-        try:
-            years = int((load_profile() or {}).get("experience", {}).get("years_of_experience_total") or 3)
-        except (TypeError, ValueError):
-            years = 3
-        profile = load_profile() or {}
-        education = profile.get("experience", {}).get("education_level") or "Master's degree"
-        sponsorship = (profile.get("work_authorization", {}).get("sponsorship_rule")
-                       or "sponsorship is needed for on-site or hybrid jobs outside the candidate's country")
-        _SYSTEM_PROMPT = SCORE_PROMPT.format(years=years, years_plus1=years + 1, years_plus2=years + 2,
-                                             years_plus5=years + 5, languages=_posting_languages(),
-                                             languages_and=_posting_languages("and"),
-                                             education=education, sponsorship=sponsorship)
-    return _SYSTEM_PROMPT
+def _flatten_skills(profile: dict, limit: int = 30) -> list[str]:
+    boundary = profile.get("skills_boundary") or {}
+    out: list[str] = []
+    for key, items in boundary.items():
+        if key in ("spoken_languages", "forbidden_skills"):
+            continue
+        if isinstance(items, list):
+            for item in items:
+                s = str(item).strip()
+                if s and s not in out:
+                    out.append(s)
+                    if len(out) >= limit:
+                        return out
+    return out
+
+
+def build_score_prompt(profile: dict | None = None) -> str:
+    """Build the scoring system prompt entirely from profile.json."""
+    prof = profile if profile is not None else (load_profile() or {})
+    scoring = prof.get("scoring") or {}
+    exp = prof.get("experience") or {}
+    personal = prof.get("personal") or {}
+    avail = prof.get("availability") or {}
+    work_auth = prof.get("work_authorization") or {}
+
+    # Experience years (0 is valid for fresh graduates)
+    years = _parse_years(exp.get("years_of_experience_total"))
+    education = exp.get("education_level") or "Master's degree"
+    sponsorship = (
+        work_auth.get("sponsorship_rule")
+        or "sponsorship is needed for on-site or hybrid jobs outside the candidate's authorized country"
+    )
+
+    # Target, transferable and excluded roles
+    target_roles = (
+        _as_list(scoring.get("target_roles"))
+        or _as_list(exp.get("target_roles"))
+        or _as_list(exp.get("target_role"))
+        or _as_list(personal.get("current_job_title"))
+    )
+    transferable_roles = (
+        _as_list(scoring.get("transferable_roles"))
+        or _as_list(exp.get("transferable_roles"))
+    )
+    excluded_roles = _as_list(scoring.get("excluded_roles"))
+
+    target_roles_str = ", ".join(target_roles) if target_roles else "roles matching the candidate's core background in the resume"
+    transferable_roles_str = (
+        ", ".join(transferable_roles)
+        if transferable_roles
+        else "adjacent roles where the candidate's core skills from the resume clearly transfer"
+    )
+    excluded_roles_str = (
+        ", ".join(excluded_roles)
+        if excluded_roles
+        else "roles outside the target and transferable directions above"
+    )
+
+    candidate_summary = (
+        str(scoring.get("candidate_summary") or "").strip()
+        or (f"targeting {', '.join(target_roles[:4])}" if target_roles else "described in the resume")
+    )
+
+    # Contract types & career stage (configurable)
+    accepted_contracts = _as_list(scoring.get("accepted_contract_types")) or list(DEFAULT_CONTRACT_TYPES)
+    allow_entry_level = _as_bool(scoring.get("allow_entry_level"), default=True)
+    allow_internship = _as_bool(scoring.get("allow_internship"), default=False)
+    exclude_management = _as_bool(scoring.get("exclude_management_roles"), default=True)
+
+    caps_cfg = scoring.get("caps") if isinstance(scoring.get("caps"), dict) else {}
+    caps = {k: int(caps_cfg.get(k, v)) for k, v in DEFAULT_CAPS.items()}
+
+    if allow_entry_level:
+        entry_level_rule = (
+            "Junior, entry-level, and graduate-programme roles are valid targets and are NEVER capped for being entry-level."
+        )
+    else:
+        entry_level_rule = (
+            f"Graduate-programme or entry-level-only roles are excluded: at most {caps['excluded_contract']}."
+        )
+
+    if allow_internship:
+        internship_rule = (
+            "Internships (stage, stagiaire, intern, Praktikum, tirocinio) are accepted and NOT capped."
+        )
+    else:
+        internship_rule = (
+            f"Internships (stage, stagiaire, intern, Praktikum, tirocinio) are excluded: at most {caps['excluded_contract']}."
+        )
+
+    phd_accepted = any(c.lower() in ("phd", "doctorat", "cifre", "thèse") for c in accepted_contracts)
+    phd_rule = "" if phd_accepted else "PhD / doctoral positions (thèse, PhD, doctorat) and "
+
+    # Years of experience and seniority thresholds
+    max_extra_full = int(scoring.get("max_extra_years_full_match", 2))
+    max_extra_cap = int(scoring.get("max_extra_years_before_cap", 5))
+    if years is None:
+        experience_fact = "experience level as stated in the resume"
+        years_cap = int(scoring.get("max_years_cap", 5))
+        years_guidance = (
+            "YEARS OF EXPERIENCE: compare the posting's requested years against the resume. "
+            f"A posting asking up to {max_extra_full} years more than the candidate has is still a full match "
+            "(take off at most one point and never let it block a 7). "
+            f"A posting asking {max_extra_full + 1} to {max_extra_cap - 1} years more: take off two points."
+        )
+    else:
+        experience_fact = (
+            "entry-level / new graduate (0 years of full-time post-graduation experience; internships/projects as shown in the resume)"
+            if years == 0
+            else f"about {years} year(s) of professional experience"
+        )
+        years_cap = int(scoring.get("max_years_cap", years + max_extra_cap))
+        full_max = years + max_extra_full
+        mid_lo = full_max + 1
+        mid_hi = max(mid_lo, years_cap - 1)
+        years_guidance = (
+            f"YEARS OF EXPERIENCE: the candidate has about {years} year(s) of experience. "
+            f"A posting asking up to {full_max} years is still a full match on experience: take off at most one point and never let it block a 7. "
+            f"A posting asking {mid_lo} to {mid_hi} years: take off two points. "
+            "Seniority labels alone (e.g. 'confirmé', 'experienced') without excessive year requirements are not an automatic cap."
+        )
+
+    if exclude_management:
+        seniority_rule = (
+            f"Roles that genuinely require people management (managing direct reports / encadrement d'équipe / "
+            f"hierarchically leading a team, e.g. Director, VP, Head of, Principal, Staff) "
+            f"or any role asking for {years_cap}+ years of experience: at most {caps['over_senior']}. "
+            f"Do NOT cap based on the word 'Manager' in a title alone: individual-contributor or project roles "
+            f"(such as Product Manager, Account Manager, Chef de projet, Chargé(e) de..., or Consultant) "
+            f"are NOT capped unless the posting actually requires managing direct reports or {years_cap}+ years."
+        )
+    else:
+        seniority_rule = f"Any role asking for {years_cap}+ years of experience: at most {caps['over_senior']}."
+
+    # Positive / negative preferences & location note
+    in_favour = _as_list(scoring.get("count_in_favour")) or _flatten_skills(prof)
+    count_in_favour_str = (
+        ", ".join(in_favour) if in_favour else "skills, tools, and domain experience shown in the resume"
+    )
+    against = _as_list(scoring.get("count_against"))
+    base_against = "a certification, degree or tool the candidate lacks (ordinary gap)"
+    count_against_str = "; ".join(against + [base_against]) if against else base_against
+
+    location_note = str(scoring.get("location_note") or "").strip()
+    if not location_note:
+        reloc = str(avail.get("relocation") or "").strip()
+        country = str(personal.get("country") or "").strip()
+        if reloc:
+            location_note = f"Location / mobility: {reloc}."
+        elif country:
+            location_note = f"Candidate target/base country: {country}."
+        else:
+            location_note = "Evaluate location compatibility using the candidate's profile and resume."
+
+    return SCORE_PROMPT.format(
+        candidate_summary=candidate_summary,
+        experience_fact=experience_fact,
+        education=education,
+        languages=_posting_languages("or", prof),
+        languages_and=_posting_languages("and", prof),
+        target_roles=target_roles_str,
+        transferable_roles=transferable_roles_str,
+        excluded_roles=excluded_roles_str,
+        accepted_contracts=", ".join(accepted_contracts),
+        entry_level_rule=entry_level_rule,
+        internship_rule=internship_rule,
+        phd_rule=phd_rule,
+        seniority_rule=seniority_rule,
+        sponsorship=sponsorship,
+        years_guidance=years_guidance,
+        count_in_favour=count_in_favour_str,
+        count_against=count_against_str,
+        location_note=location_note,
+        cap_language=caps["language"],
+        cap_unrelated_role=caps["unrelated_role"],
+        cap_transferable_role=caps["transferable_role"],
+        cap_contract=caps["excluded_contract"],
+        cap_senior=caps["over_senior"],
+        cap_must_have=caps["unmet_must_have"],
+    )
+
+
+def _system_prompt(profile: dict | None = None) -> str:
+    """Return the rendered scoring prompt, refreshing automatically when profile.json changes."""
+    global _SYSTEM_PROMPT_CACHE
+    if profile is not None:
+        return build_score_prompt(profile)
+    prof = load_profile() or {}
+    key = json.dumps(
+        {
+            "scoring": prof.get("scoring"),
+            "experience": prof.get("experience"),
+            "languages": prof.get("languages"),
+            "work_authorization": prof.get("work_authorization"),
+            "availability": prof.get("availability"),
+            "skills_boundary": prof.get("skills_boundary"),
+            "personal": {
+                "country": (prof.get("personal") or {}).get("country"),
+                "current_job_title": (prof.get("personal") or {}).get("current_job_title"),
+            },
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    if _SYSTEM_PROMPT_CACHE is None or _SYSTEM_PROMPT_CACHE[0] != key:
+        _SYSTEM_PROMPT_CACHE = (key, build_score_prompt(prof))
+    return _SYSTEM_PROMPT_CACHE[1]
 
 
 def _parse_score_response(response: str) -> dict:
@@ -111,23 +371,33 @@ def _parse_score_response(response: str) -> dict:
     return {"score": score, "keywords": keywords, "reasoning": reasoning}
 
 
-def score_job(resume_text: str, job: dict) -> dict:
+def score_job(resume_text: str, job: dict, profile: dict | None = None) -> dict:
     """Score a single job against the resume.
 
     Args:
         resume_text: The candidate's full resume text.
         job: Job dict with keys: title, site, location, full_description.
+        profile: Optional profile dict override (defaults to load_profile()).
 
     Returns:
         {"score": int, "keywords": str, "reasoning": str}
     """
     # Postings clearly written in a language the candidate does not read are not wanted:
     # decide here and save the model call (bilingual or unclear texts still go to the model).
+    allowed_langs = {lang.lower() for lang in _posting_languages_list(profile)}
     other = detect_other_language(job.get("full_description"))
     if other:
-        return {"score": 2, "keywords": "",
-                "reasoning": f"Cap 1: the posting is written in {OTHER_LANG_NAMES[other]}; only postings in "
-                             f"{_posting_languages()} are wanted."}
+        lang_label = OTHER_LANG_NAMES[other]
+        # Respect user's posting_languages if they explicitly included a language from _OTHER_MARKERS
+        if not any(part.strip().lower() in allowed_langs for part in re.split(r"\bor\b|,", lang_label)):
+            return {
+                "score": 2,
+                "keywords": "",
+                "reasoning": (
+                    f"Cap 1: the posting is written in {lang_label}; only postings in "
+                    f"{_posting_languages('or', profile)} are wanted."
+                ),
+            }
 
     job_text = (
         f"TITLE: {job['title']}\n"
@@ -137,7 +407,7 @@ def score_job(resume_text: str, job: dict) -> dict:
     )
 
     messages = [
-        {"role": "system", "content": _system_prompt()},
+        {"role": "system", "content": _system_prompt(profile)},
         {"role": "user", "content": f"RESUME:\n{resume_text}\n\n---\n\nJOB POSTING:\n{job_text}"},
     ]
 
