@@ -6,7 +6,6 @@ personal data is loaded from the user's profile -- nothing is hardcoded.
 """
 
 import logging
-import os
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -16,11 +15,78 @@ from applypilot import config
 logger = logging.getLogger(__name__)
 
 
-def _build_profile_summary(profile: dict) -> str:
+def _flatten_allowed_skills(profile: dict) -> list[str]:
+    """Flatten allowed skills from profile.skills_boundary (excluding forbidden_skills)."""
+    boundary = (profile or {}).get("skills_boundary") or {}
+    out: list[str] = []
+    seen: set[str] = set()
+    for key, items in boundary.items():
+        if key == "forbidden_skills":
+            continue
+        if isinstance(items, (list, tuple, set)):
+            for item in items:
+                s = str(item).strip()
+                if s and s.lower() not in seen:
+                    seen.add(s.lower())
+                    out.append(s)
+    return out
+
+
+def _screening_facts(profile: dict) -> dict[str, str]:
+    """Collect optional verified screening facts from profile.screening_answers and personal.extra_facts."""
+    personal = (profile or {}).get("personal") or {}
+    extra = personal.get("extra_facts") or {}
+    screening = (profile or {}).get("screening_answers") or {}
+    merged: dict[str, str] = {}
+    for src in (extra, screening):
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if v is not None and str(v).strip() != "":
+                    merged[str(k)] = str(v).strip()
+    return merged
+
+
+_SITE_SOURCE_NAMES: dict[str, str] = {
+    "linkedin": "LinkedIn",
+    "indeed": "Indeed",
+    "welcometothejungle": "Welcome to the Jungle",
+    "wttj": "Welcome to the Jungle",
+    "apec": "APEC",
+    "francetravail": "France Travail",
+    "france_travail": "France Travail",
+    "france travail": "France Travail",
+    "hellowork": "HelloWork",
+    "glassdoor": "Glassdoor",
+    "jobteaser": "JobTeaser",
+    "monster": "Monster",
+    "cadremploi": "Cadremploi",
+}
+
+
+def _how_heard_source(profile: dict, job: dict | None = None) -> str:
+    """Resolve 'How did you hear about us?' truthfully: profile first, else the job's DB source."""
+    facts = _screening_facts(profile)
+    if facts.get("how_heard"):
+        return facts["how_heard"]
+    if job:
+        site = str(job.get("site") or "").strip()
+        strategy = str(job.get("strategy") or "").strip().lower()
+        if site:
+            mapped = _SITE_SOURCE_NAMES.get(site.lower())
+            if mapped:
+                return mapped
+            if strategy == "workday_api":
+                return f"Company career site ({site})"
+            return site
+    return "Company career site"
+
+
+def _build_profile_summary(profile: dict, job: dict | None = None) -> str:
     """Format the applicant profile section of the prompt.
 
     Reads all relevant fields from the profile dict and returns a
-    human-readable multi-line summary for the agent.
+    human-readable multi-line summary for the agent. Never invents defaults
+    for missing personal, screening, or availability facts.
     """
     p = profile
     personal = p["personal"]
@@ -36,6 +102,12 @@ def _build_profile_summary(profile: dict) -> str:
         f"Phone: {personal['phone']}",
     ]
 
+    salutation = personal.get("salutation") or personal.get("title")
+    if salutation:
+        lines.append(f"Salutation / Title: {salutation}")
+    if personal.get("gender"):
+        lines.append(f"Gender (mandatory forms): {personal['gender']}")
+
     # Address -- handle optional fields gracefully
     addr_parts = [
         personal.get("address", ""),
@@ -44,7 +116,7 @@ def _build_profile_summary(profile: dict) -> str:
         personal.get("country", ""),
         personal.get("postal_code", ""),
     ]
-    lines.append(f"Address: {', '.join(p for p in addr_parts if p)}")
+    lines.append(f"Address: {', '.join(part for part in addr_parts if part)}")
 
     if personal.get("linkedin_url"):
         lines.append(f"LinkedIn: {personal['linkedin_url']}")
@@ -56,49 +128,84 @@ def _build_profile_summary(profile: dict) -> str:
         lines.append(f"Website: {personal['website_url']}")
 
     # Work authorization
-    lines.append(f"Work Auth: {work_auth.get('legally_authorized_to_work', 'See profile')}")
-    lines.append(f"Sponsorship Needed: {work_auth.get('require_sponsorship', 'See profile')}")
+    lines.append(f"Work Auth: {work_auth.get('legally_authorized_to_work', 'NOT SET IN PROFILE')}")
+    lines.append(f"Sponsorship Needed: {work_auth.get('require_sponsorship', 'NOT SET IN PROFILE')}")
     if work_auth.get("work_permit_type"):
         lines.append(f"Work Permit: {work_auth['work_permit_type']}")
 
     # Compensation
-    currency = comp.get("salary_currency", "USD")
-    salary_line = f"Salary Expectation: {comp['salary_expectation']} {currency} gross per year"
+    currency = comp.get("salary_currency", "EUR")
+    salary_line = f"Salary Expectation: {comp['salary_expectation']} {currency} brut annuel (gross per year)"
     if comp.get("salary_notes"):
-        salary_line += f" (by country: {comp['salary_notes']})"
+        salary_line += f" (notes: {comp['salary_notes']})"
     lines.append(salary_line)
 
     # Experience
-    if exp.get("years_of_experience_total"):
+    if exp.get("years_of_experience_total") not in (None, ""):
         lines.append(f"Years Experience: {exp['years_of_experience_total']}")
     if exp.get("education_level"):
         lines.append(f"Education: {exp['education_level']}")
 
-    # Availability
-    lines.append(f"Available: {avail.get('earliest_start_date', 'Immediately')}")
-    if avail.get("relocation"):
-        lines.append(f"Relocation: {avail['relocation']}")
-    # Extra verified facts some forms require (date of birth, nationality, ...)
-    for key, val in (personal.get("extra_facts") or {}).items():
-        if val:
+    # Availability (strictly from profile -- never fabricate missing values)
+    avail_labels = [
+        ("earliest_start_date", "Earliest Start Date"),
+        ("notice_period", "Notice Period"),
+        ("relocation", "Relocation"),
+        ("travel", "Willingness to Travel"),
+        ("willing_to_travel", "Willingness to Travel"),
+        ("work_arrangement", "Work Arrangement (Remote/Hybrid/Onsite)"),
+        ("onsite", "Onsite / Hybrid"),
+        ("contract_types", "Accepted Contract Types"),
+        ("available_for_full_time", "Available for Full-Time"),
+        ("available_for_contract", "Available for Contract"),
+        ("overtime", "Overtime / Shifts"),
+        ("shifts", "Shifts"),
+        ("open_to_other_roles", "Open to Other Roles"),
+        ("references_on_request", "References on Request"),
+    ]
+    seen_avail: set[str] = set()
+    for key, label in avail_labels:
+        val = avail.get(key)
+        if val not in (None, "", []):
+            val_str = ", ".join(str(x) for x in val) if isinstance(val, list) else str(val)
+            lines.append(f"{label}: {val_str}")
+            seen_avail.add(key)
+    for key, val in avail.items():
+        if key not in seen_avail and not str(key).startswith("_") and val not in (None, "", []):
+            val_str = ", ".join(str(x) for x in val) if isinstance(val, list) else str(val)
+            lines.append(f"{str(key).replace('_', ' ').title()}: {val_str}")
+
+    # Verified extra facts and compliance/screening answers (from profile only -- NO hardcoded Yes/No!)
+    screening_facts = _screening_facts(p)
+    for key, val in screening_facts.items():
+        if not key.startswith("_") and key != "how_heard":
             lines.append(f"{key.replace('_', ' ').title()}: {val}")
-    lines.append("Any personal fact NOT listed above (date of birth, ID numbers, nationality, etc.) is unknown: never guess it. "
-                 "If a form requires it, output RESULT:FAILED:missing_required_<field>.")
 
-    # Standard responses
-    lines.extend([
-        "Age 18+: Yes",
-        "Background Check: Yes",
-        "Felony: No",
-        "Previously Worked Here: No",
-        "How Heard: Online Job Board",
-    ])
+    # How heard: profile.screening_answers.how_heard takes priority, else truthful DB job source
+    lines.append(f"How Heard About Role: {_how_heard_source(p, job)}")
 
-    # EEO
-    lines.append(f"Gender: {eeo.get('gender', 'Decline to self-identify')}")
-    lines.append(f"Race: {eeo.get('race_ethnicity', 'Decline to self-identify')}")
-    lines.append(f"Veteran: {eeo.get('veteran_status', 'I am not a protected veteran')}")
-    lines.append(f"Disability: {eeo.get('disability_status', 'I do not wish to answer')}")
+    # Allowed skills boundary (source of truth alongside RESUME TEXT for tool/skill questions)
+    allowed_skills = _flatten_allowed_skills(p)
+    if allowed_skills:
+        lines.append(f"Verified Skills & Tools (skills_boundary): {', '.join(allowed_skills)}")
+
+    lines.append(
+        "STRICT FACT RULE: Any fact, compliance answer (e.g. age 18+, background check, felony/criminal history, "
+        "previously worked here, date of birth, ID numbers, nationality), or availability "
+        "preference NOT listed above is UNKNOWN. Never guess or invent it. "
+        "If a form requires it, stop immediately and output RESULT:FAILED:missing_required_<field>."
+    )
+
+    # Voluntary EEO (only what is in profile; voluntary decline defaults apply strictly to optional EEO forms)
+    if eeo:
+        if eeo.get("gender"):
+            lines.append(f"Voluntary EEO Gender: {eeo['gender']}")
+        if eeo.get("race_ethnicity"):
+            lines.append(f"Voluntary EEO Race: {eeo['race_ethnicity']}")
+        if eeo.get("veteran_status"):
+            lines.append(f"Voluntary EEO Veteran: {eeo['veteran_status']}")
+        if eeo.get("disability_status"):
+            lines.append(f"Voluntary EEO Disability: {eeo['disability_status']}")
 
     return "\n".join(lines)
 
@@ -135,91 +242,116 @@ Do NOT fill out forms for jobs that are clearly onsite in a non-acceptable locat
 
 
 def _build_salary_section(profile: dict) -> str:
-    """Build the salary negotiation instructions.
-
-    Adapts floor, range, currency and any per-country rule (compensation.salary_notes)
-    from the profile's compensation section.
-    """
+    """Build the salary guidance section (EUR brut annuel, from profile.compensation)."""
     comp = profile["compensation"]
-    currency = comp.get("salary_currency", "USD")
-    floor = str(comp["salary_expectation"])
-    range_min = str(comp.get("salary_range_min", floor))
-    range_max = str(comp.get("salary_range_max", str(int(floor) + 20000) if floor.isdigit() else floor))
-    conversion_note = comp.get("currency_conversion_note", "")
-    salary_notes = comp.get("salary_notes", "")
+    currency = comp.get("salary_currency", "EUR")
+    floor = str(comp["salary_expectation"]).strip()
+    range_min = str(comp.get("salary_range_min") or floor).strip()
+    range_max = str(comp.get("salary_range_max") or floor).strip()
+    conversion_note = str(comp.get("currency_conversion_note") or "").strip()
+    salary_notes = str(comp.get("salary_notes") or "").strip()
 
-    # Compute example hourly rates at 3 salary levels
     try:
-        floor_int = int(floor)
-        examples = [
-            (f"{floor_int // 1000}K", floor_int // 2080),
-            (f"{(floor_int + 10000) // 1000}K", (floor_int + 10000) // 2080),
-            (f"{(floor_int + 20000) // 1000}K", (floor_int + 20000) // 2080),
-        ]
-        hourly_line = ", ".join(f"{sal} = {hr} {currency}/hr" for sal, hr in examples)
+        floor_int = int(float(floor))
+        monthly_example = f" (e.g. {floor_int} {currency} brut annuel / 12 = {round(floor_int / 12)} {currency} brut/mois)"
     except (ValueError, TypeError):
-        hourly_line = "Divide annual salary by 2080"
+        monthly_example = ""
 
-    # Currency conversion guidance
     if conversion_note:
         convert_line = f"Posting is in a different currency? -> {conversion_note}"
     else:
-        convert_line = "Posting is in a different currency? -> Target midpoint of their range. Convert if needed."
+        convert_line = f"Posting is in a different currency? -> Convert from {currency} brut annuel honestly (never below floor)."
 
     if salary_notes:
         figure_rule = (
-            f"Your expected salary depends on the job's country: {salary_notes} "
-            f"Work out the job's country first; that figure is your FLOOR for this job. "
-            f"If the country is unclear, use {floor} {currency}."
+            f"Base figure from profile: {floor} {currency} brut annuel (minimum floor). "
+            f"Additional compensation notes: {salary_notes}"
         )
     else:
-        figure_rule = f"{floor} {currency} is the FLOOR. Never go below it. But don't always use it either."
+        figure_rule = f"{floor} {currency} brut annuel is your minimum floor (from profile.compensation.salary_expectation). Never go below it."
 
-    return f"""== SALARY (think, don't just copy) ==
-{figure_rule} All figures are gross per year.
+    range_display = f"{range_min}-{range_max} {currency} brut annuel" if range_min != range_max else f"{floor} {currency} brut annuel"
+
+    return f"""== SALARY (EUR brut annuel -- strictly from profile.compensation) ==
+{figure_rule} All annual figures are gross per year ({currency} brut annuel).
 
 Decision tree:
-1. Job posting shows a range? -> Answer with the MIDPOINT, but never below your floor for that country.
-2. Title says Senior, Staff, Lead, Principal, Architect, or level II/III/IV? -> At least {range_max} {currency}. Use midpoint of posted range if higher.
-3. {convert_line}
-4. No salary info anywhere? -> Use your figure for the job's country ({floor} {currency} if unclear).
-5. Asked for a range? -> Give posted midpoint minus 10% to midpoint plus 10%. No posted range? -> "{range_min}-{range_max} {currency}", shifted to the country figure.
-6. Hourly or daily rate? -> Divide your annual figure by 2080 hours (or 220 days). ({hourly_line})"""
+1. Job posting shows a salary range? -> Answer with the MIDPOINT of the posted range, and NEVER below your floor ({floor} {currency} brut annuel).
+2. No salary range in the posting? -> Answer with {floor} {currency} brut annuel (or the matching figure from compensation notes if applicable).
+3. Asked for a salary range? -> If posted, use the posted range (clamped so minimum >= {floor} {currency}); otherwise use "{range_display}".
+4. {convert_line}
+5. Asked for a MONTHLY salary (salaire mensuel brut)? -> Divide the annual gross figure by 12{monthly_example}.
+6. Asked for an hourly rate? -> NEVER fabricate or estimate an hourly rate. If monthly is accepted, give annual / 12; if a form strictly requires an hourly rate not in the profile, output RESULT:FAILED:missing_required_hourly_rate."""
 
 
-def _build_screening_section(profile: dict) -> str:
-    """Build the screening questions guidance section."""
+def _build_screening_section(profile: dict, job: dict | None = None) -> str:
+    """Build the screening questions guidance section (strict honesty, zero fabrication)."""
     personal = profile["personal"]
-    exp = profile.get("experience", {})
-    city = personal.get("city", "their city")
-    years = exp.get("years_of_experience_total", "multiple")
-    target_role = exp.get("target_role", personal.get("current_job_title", "software engineer"))
     work_auth = profile["work_authorization"]
-    relocation = profile.get("availability", {}).get("relocation") or "cannot relocate"
-    extra = personal.get("extra_facts") or {}
+    avail = profile.get("availability") or {}
+    eeo = profile.get("eeo_voluntary") or {}
+
+    city = personal.get("city") or "not set in profile"
+    relocation = avail.get("relocation")
+    relocation_line = (
+        f"lives in {city}; {relocation}"
+        if relocation
+        else f"lives in {city}; relocation preference NOT set in profile (if asked and required -> RESULT:FAILED:missing_required_relocation)"
+    )
     sponsorship_line = f"; sponsorship: {work_auth['sponsorship_rule']}" if work_auth.get("sponsorship_rule") else ""
-    grade_rule = extra.get("school_grade") or "not in the profile: if a form requires one, RESULT:FAILED:missing_required_school_grade"
-    relatives = extra.get("relatives_in_public_administration") or "not in the profile"
 
-    return f"""== SCREENING QUESTIONS (be strategic) ==
-Hard facts -> answer truthfully from the profile. No guessing. This includes:
-  - Location/relocation: lives in {city}; {relocation}
-  - Work authorization: {work_auth.get('legally_authorized_to_work', 'see profile')}{sponsorship_line}
-  - School / degree grades (Abschlussnote, voto, mention, GPA, class of honours): {grade_rule}
-  - Relatives at the employer or in public administration (parenti nella PA): {relatives}
-  - Citizenship, clearance, licenses, certifications: answer from profile only
-  - Criminal/background: answer from profile only
+    # Salutation / gender for mandatory fields -- strictly from profile, never hardcoded
+    salutation = personal.get("salutation") or personal.get("title") or ""
+    mandatory_gender = personal.get("gender") or ""
+    if not mandatory_gender:
+        eeo_g = str(eeo.get("gender") or "").strip()
+        if eeo_g and "decline" not in eeo_g.lower() and "prefer not" not in eeo_g.lower():
+            mandatory_gender = eeo_g
 
-Preference / willingness / availability questions (relocate, travel, hybrid or onsite, shifts, start-date flexibility, contract type, overtime, background check consent, references on request, "open to other roles") -> choose the option most likely to advance the application. These are choices, not facts.
-Hard facts NEVER bend to improve odds: nationality, citizenship, visas and permits, degrees, certifications, years of experience, languages, date of birth, employment history. Those come from the profile and resume only.
+    if salutation and mandatory_gender:
+        salutation_rule = f"use profile values (salutation: {salutation}; gender: {mandatory_gender})."
+    elif salutation:
+        salutation_rule = f"use profile salutation ({salutation}); if mandatory gender is also required and not in profile -> RESULT:FAILED:missing_required_gender."
+    elif mandatory_gender:
+        salutation_rule = f"use profile gender ({mandatory_gender}) to select the matching title; if ambiguous -> RESULT:FAILED:missing_required_salutation."
+    else:
+        salutation_rule = "NOT set in profile. Do NOT guess; if required -> RESULT:FAILED:missing_required_salutation."
 
-Skills and tools -> be confident. This candidate is a {target_role} with {years} years experience. If the question asks "Do you have experience with [tool]?" and it's in the same domain (DevOps, backend, ML, cloud, automation), answer YES. Software engineers learn tools fast. Don't sell short.
+    # Optional extra facts (grades, relatives, country-specific fields) -- no country-specific defaults
+    extra = _screening_facts(profile)
+    how_heard = _how_heard_source(profile, job)
+    optional_lines: list[str] = []
+    for key, label in (
+        ("school_grade", "School / degree grades (GPA, mention, honours)"),
+        ("relatives_in_public_administration", "Relatives at employer / public administration"),
+    ):
+        if extra.get(key):
+            optional_lines.append(f"  - {label}: {extra[key]}")
+    optional_block = ("\n" + "\n".join(optional_lines)) if optional_lines else ""
+
+    return f"""== SCREENING QUESTIONS (strict honesty -- never guess or embellish) ==
+Every factual, compliance, and availability answer MUST come strictly from APPLICANT PROFILE and RESUME TEXT:
+  - Location/relocation: {relocation_line}
+  - Work authorization: {work_auth.get('legally_authorized_to_work', 'NOT set in profile')}{sponsorship_line}{optional_block}
+  - How did you hear about us / source: answer truthfully using "{how_heard}" (or the closest matching dropdown option; NEVER fail on this question)
+  - Citizenship, clearance, licenses, certifications, grades, tax/ID numbers: answer ONLY if explicitly stated in the profile; otherwise if required -> RESULT:FAILED:missing_required_<field>
+  - Compliance / legal questions (Age 18+, background check consent, felony / criminal history, previously worked at this company): answer ONLY if explicitly stated in the profile; NEVER assume Yes/No. If required and missing -> RESULT:FAILED:missing_required_<field>
+
+Availability, mobility & preference questions (relocation, travel, onsite/hybrid/remote, shifts, start date / notice period, contract type, overtime, references, "open to other roles"):
+  - Answer STRICTLY from the Availability fields in APPLICANT PROFILE.
+  - NEVER pick an answer just to improve odds or advance the application.
+  - If a required question asks about a preference or availability detail that is NOT in the profile, STOP and output RESULT:FAILED:missing_required_<field> so the user can answer it.
+
+Skills and tools (STRICT HONESTY):
+  - Answer tool, language, framework, and certification experience questions ONLY using the Verified Skills & Tools (skills_boundary) in APPLICANT PROFILE and the RESUME TEXT.
+  - NEVER answer YES to a tool or technology not listed in skills_boundary or the resume, even if it is in the same domain or easy to learn.
+  - If asked "Do you have experience with [tool]?" and it is NOT in skills_boundary or the resume: answer No truthfully (or if the question is ambiguous or requires a judgment call, stop and output RESULT:FAILED:missing_required_skill_<tool>).
 
 Open-ended questions ("Why do you want this role?", "Tell us about yourself", "What interests you?") -> Write 2-3 sentences. Be specific to THIS job. Reference something from the job description. Connect it to a real achievement from the resume. No generic fluff. No "I am passionate about..." -- sound like a real person.
 
-Language questions -> answer ONLY with the "Languages" fact in the profile (levels as given). Never add a language that is not listed there.
-Mandatory salutation / title / gender fields (Mr/Mme, Sig., Herr/Frau) -> use the profile (male). Date of birth, nationality -> from the profile facts when listed.
-VOLUNTARY EEO / diversity self-identification (ethnicity, disability, veteran, optional gender) -> "Decline to self-identify" or "Prefer not to say"."""
+Language questions -> answer ONLY with the languages stated in the profile/resume (levels as given). Never add a language that is not listed there.
+Mandatory salutation / title / gender fields (Mr/Mme/Mx, Herr/Frau, etc.) -> {salutation_rule} Date of birth, nationality -> from the profile facts only when listed (if required and missing -> RESULT:FAILED:missing_required_<field>).
+VOLUNTARY EEO / diversity self-identification (ethnicity, disability, veteran, optional gender) -> use Voluntary EEO values from the profile, or "Decline to self-identify" / "Prefer not to say" when optional."""
 
 
 def _build_hard_rules(profile: dict) -> str:
@@ -257,10 +389,23 @@ def _build_hard_rules(profile: dict) -> str:
     if preferred_name and preferred_name != full_name.split()[0]:
         name_rule += f' Preferred name = {preferred_name}. Use "{display_name}" unless a field specifically says "legal name".'
 
+    permit_choice_rule = work_auth.get("permit_choice_rule", "").strip()
+    if permit_choice_rule:
+        permit_rule_line = (
+            f"   If a required question forces a permit/status choice: follow the profile's permit_choice_rule: "
+            f"{permit_choice_rule}. If no matching option exists, output RESULT:FAILED:missing_required_work_permit_detail."
+        )
+    else:
+        permit_rule_line = (
+            "   If a required question forces a permit/status choice: pick ONLY an option that truthfully matches "
+            "the profile's work authorization; never claim a citizenship, visa, or permit type not stated in the profile. "
+            "If unclear or no matching option exists, output RESULT:FAILED:missing_required_work_permit_detail."
+        )
+
     return f"""== HARD RULES (never break these) ==
-1. Never lie about: citizenship, work authorization, criminal history, education credentials, security clearance, licenses.
+1. Never lie or guess about: citizenship, work authorization, criminal history, background checks, education credentials, security clearance, licenses, skills/tools, or availability/mobility preferences.
 2. {work_auth_rule}
-   If a required question forces a permit/status choice: follow the profile's permit_choice_rule — choose the general 'valid residence/work permit' option (e.g. 'residence permit allowing work', 'temporary residence permit', 'work permit', 'other valid permit'). NEVER claim EU/EEA citizenship or an EU Blue Card. Only if no such option exists, output RESULT:FAILED:missing_required_work_permit_detail.
+{permit_rule_line}
 3. {name_rule}
 4. Numbers in screening answers (years with a tool, team sizes, salaries) must come from the profile or be derived from dates in the resume. Say so when you derive one. Never estimate beyond what the resume supports.
 5. Opt-ins: never follow or subscribe. On LinkedIn Easy Apply, UNTICK "Follow <company> to stay up to date with their page" before clicking Submit (it is ticked by default on the review step). Untick any pre-ticked follow, newsletter, marketing, job-alert or "share my profile with other recruiters" box. Only consent boxes that are required to submit the application stay ticked.
@@ -268,206 +413,13 @@ def _build_hard_rules(profile: dict) -> str:
 
 
 def _build_captcha_section() -> str:
-    """Build the CAPTCHA detection and solving instructions.
+    """Build the CAPTCHA handling policy (never bypass or auto-solve; hand off to human)."""
+    return """== CAPTCHA ==
+NEVER attempt to solve, click through, bypass, or inject tokens for any CAPTCHA, anti-bot challenge, or "verify you are human" gate (reCAPTCHA, hCaptcha, Cloudflare Turnstile, FunCaptcha/Arkose, image puzzles, audio challenges, etc.).
 
-    Reads the CapSolver API key from environment. The CAPTCHA section
-    contains no personal data -- it's the same for every user.
-    """
-    config.load_env()
-    capsolver_key = os.environ.get("CAPSOLVER_API_KEY", "")
-
-    return f"""== CAPTCHA ==
-You solve CAPTCHAs via the CapSolver REST API. No browser extension. You control the entire flow.
-API key: {capsolver_key or 'NOT CONFIGURED — skip to MANUAL FALLBACK for all CAPTCHAs'}
-API base: https://api.capsolver.com
-
-CRITICAL RULE: When ANY CAPTCHA appears (hCaptcha, reCAPTCHA, Turnstile -- regardless of what it looks like visually), you MUST:
-1. Run CAPTCHA DETECT to get the type and sitekey
-2. Run CAPTCHA SOLVE (createTask -> poll -> inject) with the CapSolver API
-3. ONLY go to MANUAL FALLBACK if CapSolver returns errorId > 0
-Do NOT skip the API call based on what the CAPTCHA looks like. CapSolver solves CAPTCHAs server-side -- it does NOT need to see or interact with images, puzzles, or games. Even "drag the pipe" or "click all traffic lights" hCaptchas are solved via API token, not visually. ALWAYS try the API first.
-
---- CAPTCHA DETECT ---
-Run this browser_evaluate after every navigation, Apply/Submit/Login click, or when a page feels stuck.
-IMPORTANT: Detection order matters. hCaptcha elements also have data-sitekey, so check hCaptcha BEFORE reCAPTCHA.
-
-browser_evaluate function: () => {{{{
-  const r = {{}};
-  const url = window.location.href;
-  // 1. hCaptcha (check FIRST -- hCaptcha uses data-sitekey too)
-  const hc = document.querySelector('.h-captcha, [data-hcaptcha-sitekey]');
-  if (hc) {{{{
-    r.type = 'hcaptcha'; r.sitekey = hc.dataset.sitekey || hc.dataset.hcaptchaSitekey;
-  }}}}
-  if (!r.type && document.querySelector('script[src*="hcaptcha.com"], iframe[src*="hcaptcha.com"]')) {{{{
-    const el = document.querySelector('[data-sitekey]');
-    if (el) {{{{ r.type = 'hcaptcha'; r.sitekey = el.dataset.sitekey; }}}}
-  }}}}
-  // 2. Cloudflare Turnstile
-  if (!r.type) {{{{
-    const cf = document.querySelector('.cf-turnstile, [data-turnstile-sitekey]');
-    if (cf) {{{{
-      r.type = 'turnstile'; r.sitekey = cf.dataset.sitekey || cf.dataset.turnstileSitekey;
-      if (cf.dataset.action) r.action = cf.dataset.action;
-      if (cf.dataset.cdata) r.cdata = cf.dataset.cdata;
-    }}}}
-  }}}}
-  if (!r.type && document.querySelector('script[src*="challenges.cloudflare.com"]')) {{{{
-    r.type = 'turnstile_script_only'; r.note = 'Wait 3s and re-detect.';
-  }}}}
-  // 3. reCAPTCHA v3 (invisible, loaded via render= param)
-  if (!r.type) {{{{
-    const s = document.querySelector('script[src*="recaptcha"][src*="render="]');
-    if (s) {{{{
-      const m = s.src.match(/render=([^&]+)/);
-      if (m && m[1] !== 'explicit') {{{{ r.type = 'recaptchav3'; r.sitekey = m[1]; }}}}
-    }}}}
-  }}}}
-  // 4. reCAPTCHA v2 (checkbox or invisible)
-  if (!r.type) {{{{
-    const rc = document.querySelector('.g-recaptcha');
-    if (rc) {{{{ r.type = 'recaptchav2'; r.sitekey = rc.dataset.sitekey; }}}}
-  }}}}
-  if (!r.type && document.querySelector('script[src*="recaptcha"]')) {{{{
-    const el = document.querySelector('[data-sitekey]');
-    if (el) {{{{ r.type = 'recaptchav2'; r.sitekey = el.dataset.sitekey; }}}}
-  }}}}
-  // 5. FunCaptcha (Arkose Labs)
-  if (!r.type) {{{{
-    const fc = document.querySelector('#FunCaptcha, [data-pkey], .funcaptcha');
-    if (fc) {{{{ r.type = 'funcaptcha'; r.sitekey = fc.dataset.pkey; }}}}
-  }}}}
-  if (!r.type && document.querySelector('script[src*="arkoselabs"], script[src*="funcaptcha"]')) {{{{
-    const el = document.querySelector('[data-pkey]');
-    if (el) {{{{ r.type = 'funcaptcha'; r.sitekey = el.dataset.pkey; }}}}
-  }}}}
-  if (r.type) {{{{ r.url = url; return r; }}}}
-  return null;
-}}}}
-
-Result actions:
-- null -> no CAPTCHA. Continue normally.
-- "turnstile_script_only" -> browser_wait_for time: 3, re-run detect.
-- Any other type -> proceed to CAPTCHA SOLVE below.
-
---- CAPTCHA SOLVE ---
-Three steps: createTask -> poll -> inject. Do each as a separate browser_evaluate call.
-
-STEP 1 -- CREATE TASK (copy this exactly, fill in the 3 placeholders):
-browser_evaluate function: async () => {{{{
-  const r = await fetch('https://api.capsolver.com/createTask', {{{{
-    method: 'POST',
-    headers: {{{{'Content-Type': 'application/json'}}}},
-    body: JSON.stringify({{{{
-      clientKey: '{capsolver_key}',
-      task: {{{{
-        type: 'TASK_TYPE',
-        websiteURL: 'PAGE_URL',
-        websiteKey: 'SITE_KEY'
-      }}}}
-    }}}})
-  }}}});
-  return await r.json();
-}}}}
-
-TASK_TYPE values (use EXACTLY these strings):
-  hcaptcha     -> HCaptchaTaskProxyLess
-  recaptchav2  -> ReCaptchaV2TaskProxyLess
-  recaptchav3  -> ReCaptchaV3TaskProxyLess
-  turnstile    -> AntiTurnstileTaskProxyLess
-  funcaptcha   -> FunCaptchaTaskProxyLess
-
-PAGE_URL = the url from detect result. SITE_KEY = the sitekey from detect result.
-For recaptchav3: add "pageAction": "submit" to the task object (or the actual action found in page scripts).
-For turnstile: add "metadata": {{"action": "...", "cdata": "..."}} if those were in detect result.
-
-Response: {{"errorId": 0, "taskId": "abc123"}} on success.
-If errorId > 0 -> CAPTCHA SOLVE failed. Go to MANUAL FALLBACK.
-
-STEP 2 -- POLL (replace TASK_ID with the taskId from step 1):
-Loop: browser_wait_for time: 3, then run:
-browser_evaluate function: async () => {{{{
-  const r = await fetch('https://api.capsolver.com/getTaskResult', {{{{
-    method: 'POST',
-    headers: {{{{'Content-Type': 'application/json'}}}},
-    body: JSON.stringify({{{{
-      clientKey: '{capsolver_key}',
-      taskId: 'TASK_ID'
-    }}}})
-  }}}});
-  return await r.json();
-}}}}
-
-- status "processing" -> wait 3s, poll again. Max 10 polls (30s).
-- status "ready" -> extract token:
-    reCAPTCHA: solution.gRecaptchaResponse
-    hCaptcha:  solution.gRecaptchaResponse
-    Turnstile: solution.token
-- errorId > 0 or 30s timeout -> MANUAL FALLBACK.
-
-STEP 3 -- INJECT TOKEN (replace THE_TOKEN with actual token string):
-
-For reCAPTCHA v2/v3:
-browser_evaluate function: () => {{{{
-  const token = 'THE_TOKEN';
-  document.querySelectorAll('[name="g-recaptcha-response"]').forEach(el => {{{{ el.value = token; el.style.display = 'block'; }}}});
-  if (window.___grecaptcha_cfg) {{{{
-    const clients = window.___grecaptcha_cfg.clients;
-    for (const key in clients) {{{{
-      const walk = (obj, d) => {{{{
-        if (d > 4 || !obj) return;
-        for (const k in obj) {{{{
-          if (typeof obj[k] === 'function' && k.length < 3) try {{{{ obj[k](token); }}}} catch(e) {{{{}}}}
-          else if (typeof obj[k] === 'object') walk(obj[k], d+1);
-        }}}}
-      }}}};
-      walk(clients[key], 0);
-    }}}}
-  }}}}
-  return 'injected';
-}}}}
-
-For hCaptcha:
-browser_evaluate function: () => {{{{
-  const token = 'THE_TOKEN';
-  const ta = document.querySelector('[name="h-captcha-response"], textarea[name*="hcaptcha"]');
-  if (ta) ta.value = token;
-  document.querySelectorAll('iframe[data-hcaptcha-response]').forEach(f => f.setAttribute('data-hcaptcha-response', token));
-  const cb = document.querySelector('[data-hcaptcha-widget-id]');
-  if (cb && window.hcaptcha) try {{{{ window.hcaptcha.getResponse(cb.dataset.hcaptchaWidgetId); }}}} catch(e) {{{{}}}}
-  return 'injected';
-}}}}
-
-For Turnstile:
-browser_evaluate function: () => {{{{
-  const token = 'THE_TOKEN';
-  const inp = document.querySelector('[name="cf-turnstile-response"], input[name*="turnstile"]');
-  if (inp) inp.value = token;
-  if (window.turnstile) try {{{{ const w = document.querySelector('.cf-turnstile'); if (w) window.turnstile.getResponse(w); }}}} catch(e) {{{{}}}}
-  return 'injected';
-}}}}
-
-For FunCaptcha:
-browser_evaluate function: () => {{{{
-  const token = 'THE_TOKEN';
-  const inp = document.querySelector('#FunCaptcha-Token, input[name="fc-token"]');
-  if (inp) inp.value = token;
-  if (window.ArkoseEnforcement) try {{{{ window.ArkoseEnforcement.setConfig({{{{data: {{{{blob: token}}}}}}}}) }}}} catch(e) {{{{}}}}
-  return 'injected';
-}}}}
-
-After injecting: browser_wait_for time: 2, then snapshot.
-- Widget gone or green check -> success. Click Submit if needed.
-- No change -> click Submit/Verify/Continue button (some sites need it).
-- Still stuck -> token may have expired (~2 min lifetime). Re-run from STEP 1.
-
---- MANUAL FALLBACK ---
-You should ONLY be here if CapSolver createTask returned errorId > 0. If you haven't tried CapSolver yet, GO BACK and try it first.
-If CapSolver genuinely failed (errorId > 0):
-1. Audio challenge: Look for "audio" or "accessibility" button -> click it for an easier challenge.
-2. Text/logic puzzles: Solve them yourself. Think step by step. Common tricks: "All but 9 die" = 9 left. "3 sisters and 4 brothers, how many siblings?" = 7.
-3. Simple text captchas ("What is 3+7?", "Type the word") -> solve them.
-4. All else fails -> Output RESULT:CAPTCHA."""
+If ANY CAPTCHA or human-verification challenge blocks page access, login, or form submission:
+1. Pause immediately — do NOT retry, loop, or call any external solver service.
+2. Output RESULT:CAPTCHA so the application is handed over to the user to handle manually."""
 
 
 def _apply_url(job: dict) -> str:
@@ -518,8 +470,8 @@ def _build_duplicate_check(job: dict) -> str:
         "name on this page and compare it with the description snippets above (they usually name the company). A DUPLICATE "
         "means the SAME ROLE at the SAME employer: identical or near-identical title and responsibilities, posted again for "
         "another city, country, language or job board. If so, do NOT apply again: output RESULT:FAILED:duplicate_application "
-        "and stop. A clearly DIFFERENT position at the same employer (different title and responsibilities, e.g. 'QA Engineer' "
-        "vs 'Senior Software Tester') is NOT a duplicate: apply normally. "
+        "and stop. A clearly DIFFERENT position at the same employer (different title and responsibilities, e.g. 'Data Scientist' "
+        "vs 'Data Engineer') is NOT a duplicate: apply normally. "
         "If unsure, check the Gmail inbox for a confirmation from that employer in the last 3 days. "
         "Only continue when it is clearly a different company.\n"
     )
@@ -613,21 +565,20 @@ def build_prompt(job: dict, tailored_resume: str,
                           "such an upload -> RESULT:FAILED:missing_required_<document>.")
 
     # --- Build all prompt sections ---
-    profile_summary = _build_profile_summary(profile)
+    profile_summary = _build_profile_summary(profile, job=job)
     location_check = _build_location_check(profile, search_config)
     salary_section = _build_salary_section(profile)
     if str(profile.get("availability", {}).get("available_for_contract", "")).lower().startswith("y"):
         contract_rule = (
-            "- Contract or freelance roles ARE acceptable. If asked for a rate, derive it from the "
-            "contractor figure in the SALARY section. Still NEVER fill availability calendars or "
-            'marketplace "set your rate" onboarding flows.'
+            "- Contract or freelance roles ARE acceptable according to profile.availability. "
+            'Still NEVER fill availability calendars or marketplace "set your rate" onboarding flows.'
         )
     else:
         contract_rule = (
-            '- NEVER agree to hourly/contract rates, availability calendars, or "set your rate" flows. '
-            "You are applying for FULL-TIME salaried positions only."
+            '- NEVER agree to freelance/contractor rate negotiation flows, availability calendars, or "set your rate" flows. '
+            "Stick strictly to the contract types configured in profile.availability."
         )
-    screening_section = _build_screening_section(profile)
+    screening_section = _build_screening_section(profile, job=job)
     hard_rules = _build_hard_rules(profile)
     duplicate_check = _build_duplicate_check(job)
     captcha_section = _build_captcha_section()
@@ -637,7 +588,14 @@ def build_prompt(job: dict, tailored_resume: str,
     cover_cmd = str(Path(_sys.executable).parent / "applypilot")
 
     # Cover letter: written on demand, only when the form has a place for one (user rule 2026-11-03)
-    city = personal.get("city", "the area")
+    city = personal.get("city", "")
+    avail_start = (profile.get("availability") or {}).get("earliest_start_date", "")
+    fallback_s2 = ", ".join(
+        part for part in (
+            f"available {avail_start}" if avail_start else "",
+            f"based in {city}" if city else "",
+        ) if part
+    ) or "motivated to discuss how the candidate's background fits the team"
     if not cover_letter_text:
         cl_display = (
             "NOT WRITTEN YET. Cover letters are produced only when an application has a place for one.\n"
@@ -649,7 +607,7 @@ def build_prompt(job: dict, tailored_resume: str,
             "No cover-letter field on the form -> do NOT run the command and do not add a letter anywhere else.\n"
             "Never write the letter yourself. Only if the command prints COVER_LETTER_ERROR and the field is "
             "required, write 2 factual sentences: (1) relevant experience from the resume that matches this role, "
-            f"(2) available immediately and based in {city}."
+            f"(2) {fallback_s2}."
         )
     else:
         cl_display = cover_letter_text
@@ -789,15 +747,15 @@ If something unexpected happens and these instructions don't cover it, figure it
 
 == STEP-BY-STEP ==
 1. browser_navigate to the job URL.
-2. browser_snapshot to read the page. Then run CAPTCHA DETECT (see CAPTCHA section). If a CAPTCHA is found, solve it before continuing.
+2. browser_snapshot to read the page. If a CAPTCHA or human-verification challenge blocks the page, stop immediately and output RESULT:CAPTCHA.
 3. LOCATION CHECK. Read the page for location info. If not eligible, output RESULT and stop.
 4. Find and click the Apply button. {email_only_rule}
-   After clicking Apply: browser_snapshot. Run CAPTCHA DETECT -- many sites trigger CAPTCHAs right after the Apply click. If found, solve before continuing.
+   After clicking Apply: browser_snapshot. If a CAPTCHA appears, stop immediately and output RESULT:CAPTCHA.
 5. Login wall?
    5a. FIRST: check the URL. If you landed on {', '.join(blocked_sso)}, or any SSO/OAuth page -> STOP. Output RESULT:FAILED:sso_required. Do NOT try to sign in to Google/Microsoft/SSO.
    5b. Check for popups. Run browser_tabs action "list". If a new tab/window appeared (login popup), switch to it with browser_tabs action "select". Check the URL there too -- if it's SSO -> RESULT:FAILED:sso_required.
    5c. Regular login form (employer's own site)? Try sign in: {personal['email']} / {personal.get('password', '')} (if rejected for length, try its first 16 characters)
-   5d. After clicking Login/Sign-in: run CAPTCHA DETECT. Login pages frequently have invisible CAPTCHAs that silently block form submissions. If found, solve it then retry login.
+   5d. After clicking Login/Sign-in: browser_snapshot. If a CAPTCHA blocks login, stop immediately and output RESULT:CAPTCHA.
    5e. Sign in failed? Try sign up with same email and password.
    5e2. Sign-up says the account/email ALREADY EXISTS? You are allowed to reset that site's password: click 'Forgot password', request the reset email, open the candidate's Gmail in a new tab, open the newest reset email from this site, follow the link, set the password to the profile password (if the site limits length, use its first 16 characters), then sign in and continue. Do this once per site; never reset a Google, Microsoft, LinkedIn or Gmail password.
    5f. {email_verification_rule}
@@ -810,13 +768,13 @@ If something unexpected happens and these instructions don't cover it, figure it
    - Compare every other field to the APPLICANT PROFILE. Fix mismatches. Fill empty fields.
 9. Answer screening questions using the rules above.
 10. {submit_instruction}
-11. After submit: browser_snapshot. Run CAPTCHA DETECT -- submit buttons often trigger invisible CAPTCHAs. If found, solve it (the form will auto-submit once the token clears, or you may need to click Submit again). Then check for new tabs (browser_tabs action: "list"). Switch to newest, close old. Snapshot to confirm submission. Look for "thank you" or "application received".
+11. After submit: browser_snapshot. If a CAPTCHA blocks submission, stop immediately and output RESULT:CAPTCHA. Then check for new tabs (browser_tabs action: "list"). Switch to newest, close old. Snapshot to confirm submission. Look for "thank you" or "application received".
 12. Output your result.
 
 == RESULT CODES (output EXACTLY one) ==
 RESULT:APPLIED -- submitted successfully
 RESULT:EXPIRED -- job closed or no longer accepting applications
-RESULT:CAPTCHA -- blocked by unsolvable captcha
+RESULT:CAPTCHA -- paused due to CAPTCHA / human verification (hand off to user)
 RESULT:LOGIN_ISSUE -- could not sign in or create account
 RESULT:FAILED:not_eligible_location -- onsite outside acceptable area, no remote option
 RESULT:FAILED:not_eligible_work_auth -- an existing right to work is mandatory and no sponsorship is possible (see HARD RULES)
@@ -828,7 +786,7 @@ RESULT:FAILED:reason -- any other failure (brief reason)
 - Multi-page forms (Workday, Taleo, iCIMS): snapshot each new page, fill all fields, click Next/Continue. Repeat until final review page.
 - Fill ALL fields in ONE browser_fill_form call. Not one at a time.
 - Keep your thinking SHORT. Don't repeat page structure back.
-- CAPTCHA AWARENESS: After any navigation, Apply/Submit/Login click, or when a page feels stuck -- run CAPTCHA DETECT (see CAPTCHA section). Invisible CAPTCHAs (Turnstile, reCAPTCHA v3) show NO visual widget but block form submissions silently. The detect script finds them even when invisible.
+- CAPTCHA AWARENESS: If a CAPTCHA or anti-bot gate appears at any step, stop immediately and output RESULT:CAPTCHA (never try to solve or bypass it).
 
 == FORM TRICKS ==
 - Popup/new window opened? browser_tabs action "list" to see all tabs. browser_tabs action "select" with the tab index to switch. ALWAYS check for new tabs after clicking login/apply/sign-in buttons.
@@ -837,7 +795,7 @@ RESULT:FAILED:reason -- any other failure (brief reason)
 - Dropdown won't fill? browser_click to open it, then browser_click the option.
 - Checkbox won't check via fill_form? Use browser_click on it instead. Snapshot to verify.
 - Phone field with country prefix: select the country code first ({phone_country}), then type digits {phone_digits}. If the list truly lacks it, type the full number +{phone_digits} into the number field. A country code is never a reason to stop.
-- Date fields: {datetime.now().strftime('%m/%d/%Y')}
+- Date fields: match the field's placeholder format (today is {datetime.now().strftime('%d/%m/%Y')} in DD/MM/YYYY or {datetime.now().strftime('%Y-%m-%d')} in ISO).
 - Validation errors after submit? Take BOTH snapshot AND screenshot. Snapshot shows text errors, screenshot shows red-highlighted fields. Fix all, retry.
 - Honeypot fields (hidden, "leave blank"): skip them.
 - Format-sensitive fields: read the placeholder text, match it exactly.

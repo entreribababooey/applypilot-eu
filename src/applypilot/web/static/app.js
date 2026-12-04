@@ -130,7 +130,7 @@ const ERR_LABEL = {
 const FAIL_HELP = {
   duplicate_application: "The same role at this employer was already applied to through another posting, so this copy was skipped on purpose.",
   login_issue: "The employer's career site has an account under your email with a password the agent did not have. Password resets are now allowed, so a retry can get through.",
-  captcha: "An image CAPTCHA blocked the form. A CapSolver key in Settings would let the agent solve these.",
+  captcha: "A CAPTCHA blocked the form. ApplyPilot paused and handed this job over for you to complete manually.",
   expired: "The posting was closed when the agent got there.",
   not_eligible_work_auth: "The posting requires existing work rights the profile does not claim (usually the UK).",
   not_eligible_location: "On-site only, in a place outside your accepted locations, or the employer restricts candidates to local residents.",
@@ -970,11 +970,11 @@ routes.settings = async (view) => {
   const scoreV = h("strong", {}, run.MIN_SCORE);
   const KEY_HELP = {
     OPENAI_API_KEY: "Scoring, CVs, letters and email sorting.", LLM_MODEL: "e.g. gpt-6-luna", GEMINI_API_KEY: "Alternative to OpenAI.",
-    LLM_URL: "Local OpenAI-compatible server instead.", CAPSOLVER_API_KEY: "Optional: solves CAPTCHAs during apply.",
+    LLM_URL: "Local OpenAI-compatible server instead.",
     GMAIL_ADDRESS: "Inbox to watch for replies.", GMAIL_APP_PASSWORD: "16-letter app password from myaccount.google.com/apppasswords.",
   };
   const KEY_NAMES = { OPENAI_API_KEY: "OpenAI API key", GEMINI_API_KEY: "Gemini API key", LLM_MODEL: "AI model", LLM_URL: "Local model URL",
-    CAPSOLVER_API_KEY: "CapSolver key", GMAIL_ADDRESS: "Gmail address", GMAIL_APP_PASSWORD: "Gmail app password" };
+    GMAIL_ADDRESS: "Gmail address", GMAIL_APP_PASSWORD: "Gmail app password" };
   const PRICE_NAMES = { llm_input: "Input tokens ($ / 1M)", llm_cached_input: "Cached input ($ / 1M)", llm_output: "Output tokens ($ / 1M)",
     apply_estimate_per_success: "Form filling, per sent application ($)", apply_estimate_per_failure: "Form filling, per failed attempt ($)" };
   const check = (ok, label) => h("div", { class: "row", style: "padding:4px 0" }, ok ? h("span", { class: "chip good" }, "OK") : h("span", { class: "chip bad" }, "Missing"), label);

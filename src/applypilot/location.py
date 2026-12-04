@@ -47,36 +47,34 @@ def resolve_candidate_location(profile: dict, job: dict, lang: str = DEFAULT_LAN
     }
 
 
-LANGUAGES_BASE = {
-    "en": "English (C1), French (C1), Italian (B1)",
-    "fr": "Anglais (C1), Français (C1), Italien (B1)",
-    "it": "inglese (C1), francese (C1), italiano (B1)",
-}
-ARABIC_NATIVE = {"en": "Arabic (native)", "fr": "Arabe (natif)", "it": "arabo (madrelingua)"}
+LANGUAGES_BASE: dict[str, str] = {}
+ARABIC_NATIVE: dict[str, str] = {}
 
 
-def _language_config() -> tuple[dict, dict]:
-    """Language lines from profile.json ("languages"), falling back to the built-in defaults."""
+def _language_config(profile: dict | None = None) -> tuple[dict, dict]:
+    """Language lines from profile.json ("languages"), empty when not configured."""
     try:
-        from applypilot.config import load_profile
-        cfg = load_profile().get("languages") or {}
-        return (cfg.get("listed") or LANGUAGES_BASE), (cfg.get("gulf_only") or ARABIC_NATIVE)
+        if profile is None:
+            from applypilot.config import load_profile
+            profile = load_profile()
+        cfg = (profile or {}).get("languages") or {}
+        return (cfg.get("listed") or {}), (cfg.get("gulf_only") or {})
     except Exception:
-        return LANGUAGES_BASE, ARABIC_NATIVE
+        return {}, {}
 
 
-def spoken_languages_for(location: dict, lang: str = DEFAULT_LANG) -> str:
-    """Languages to present, in the resume's language; 'gulf_only' languages only for Gulf postings."""
-    listed, gulf = _language_config()
+def spoken_languages_for(location: dict, lang: str = DEFAULT_LANG, profile: dict | None = None) -> str:
+    """Languages to present, in the resume's language; optional 'gulf_only' only when configured."""
+    listed, gulf = _language_config(profile)
     base = listed.get(lang) or listed.get("en") or next(iter(listed.values()), "")
     extra = gulf.get(lang) or gulf.get("en") or ""
     if location.get("mention_arabic") and extra:
-        return f"{base}, {extra}"
+        return f"{base}, {extra}" if base else extra
     return base
 
 
 def profile_for_job(profile: dict, job: dict, lang: str = DEFAULT_LANG) -> dict:
-    """Deep copy of the profile with the location fields set for this job."""
+    """Deep copy of the profile with per-country location fields applied (without inventing facts)."""
     loc = resolve_candidate_location(profile, job, lang)
     p = copy.deepcopy(profile)
     p.setdefault("personal", {})
@@ -90,20 +88,14 @@ def profile_for_job(profile: dict, job: dict, lang: str = DEFAULT_LANG) -> dict:
     if "address" in entry:
         p["personal"]["address"] = entry.get("address", "")
         p["personal"]["postal_code"] = entry.get("postal_code", "")
-    p.setdefault("availability", {})["relocation"] = loc["relocation"]
-    facts = p["personal"].setdefault("extra_facts", {})
-    facts["languages"] = (
-        spoken_languages_for(loc)
-        + ("" if loc["mention_arabic"] else " (do not mention Arabic)")
-        + "; German, Spanish, Dutch, Polish and any other language: none (answer 'none' / lowest level when a form requires a level)"
-    )
-    if loc["country_code"] == "GULF":
-        # Tunisian national: Gulf roles need an employer-sponsored employment visa.
-        p["work_authorization"] = {
-            "legally_authorized_to_work": "Not yet for this country; requires employer visa sponsorship (standard for Gulf hires)",
-            "require_sponsorship": "Yes, employment visa sponsorship for UAE/Qatar/Saudi Arabia",
-            "work_permit_type": "Tunisian national, authorized to work in Europe; needs an employer-sponsored visa for Gulf roles",
-        }
+    # Never overwrite or fabricate availability.relocation: keep strictly what profile.json says.
+    spoken = spoken_languages_for(loc, lang=lang, profile=profile)
+    if spoken:
+        facts = p["personal"].setdefault("extra_facts", {})
+        facts.setdefault(
+            "languages",
+            f"{spoken}; any other language not listed here: none",
+        )
     return p
 
 

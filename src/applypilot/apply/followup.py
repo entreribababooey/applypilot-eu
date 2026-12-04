@@ -154,7 +154,7 @@ def _run_agent(prompt: str, port: int, worker_dir: Path, model: str) -> tuple[st
     low = out.lower()
     if any(m in low for m in _CLI_PAUSE_MARKERS):
         return "PAUSED", out[-500:]
-    m = re.search(r"RESULT:(DONE|NEEDS_HUMAN(?::[^\n]*)?|FAILED(?::[^\n]*)?)", out)
+    m = re.search(r"RESULT:(DONE|CAPTCHA|NEEDS_HUMAN(?::[^\n]*)?|FAILED(?::[^\n]*)?)", out)
     return (m.group(1).strip() if m else "FAILED:no_result_line"), out
 
 
@@ -197,7 +197,7 @@ def run_followups(limit: int = 10, headless: bool | None = None, model: str = "s
             break
         kind = result.split(":", 1)[0]
         note = result.split(":", 1)[1] if ":" in result else ""
-        status = {"DONE": "done", "NEEDS_HUMAN": "needs_human"}.get(kind, "failed")
+        status = {"DONE": "done", "NEEDS_HUMAN": "needs_human", "CAPTCHA": "needs_human"}.get(kind, "failed")
         conn.execute("UPDATE email_responses SET followup_status=?, followup_note=?, handled=? WHERE message_id=?",
                      (status, (note or kind.lower())[:300] + f" ({elapsed}s)", 1 if status == "done" else 0, row["message_id"]))
         conn.commit()
