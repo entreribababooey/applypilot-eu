@@ -91,7 +91,7 @@ def run(
     only: Optional[list[str]] = typer.Option(
         None,
         "--only",
-        help="Limit discover stage to specific sources (comma-separated or repeatable): jobspy, workday, smartextract, alerts.",
+        help="Limit discover stage to specific sources (comma-separated or repeatable): jobspy, francetravail, apec, alerts, workday, smartextract.",
     ),
     validation: str = typer.Option(
         "normal",
@@ -640,6 +640,13 @@ def doctor() -> None:
     else:
         results.append(("LLM API key", fail_mark,
                         f"Set GEMINI_API_KEY in {ENV_PATH} (or run 'applypilot init')"))
+
+    # France Travail API (optional discovery source)
+    if os.environ.get("FRANCE_TRAVAIL_CLIENT_ID") and os.environ.get("FRANCE_TRAVAIL_CLIENT_SECRET"):
+        results.append(("France Travail API", ok_mark, "credentials set"))
+    else:
+        results.append(("France Travail API", "[dim]optional[/dim]",
+                        f"Set FRANCE_TRAVAIL_CLIENT_ID / _SECRET in {ENV_PATH} (free app on francetravail.io)"))
 
     # --- Tier 3 checks ---
     # Claude Code CLI

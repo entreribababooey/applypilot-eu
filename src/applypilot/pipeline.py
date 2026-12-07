@@ -34,7 +34,7 @@ console = Console()
 
 STAGE_ORDER = ("discover", "enrich", "score", "tailor", "cover", "pdf")
 
-DISCOVER_SOURCES = ("jobspy", "alerts", "workday", "smartextract")
+DISCOVER_SOURCES = ("jobspy", "francetravail", "apec", "alerts", "workday", "smartextract")
 
 
 def parse_discover_only(values: list[str] | str | None) -> list[str] | None:
@@ -68,7 +68,7 @@ def parse_discover_only(values: list[str] | str | None) -> list[str] | None:
     return [s for s in DISCOVER_SOURCES if s in selected]
 
 STAGE_META: dict[str, dict] = {
-    "discover": {"desc": "Job discovery (JobSpy + Workday + smart extract)"},
+    "discover": {"desc": "Job discovery (JobSpy + France Travail + APEC + alerts + Workday + smart extract)"},
     "enrich":   {"desc": "Detail enrichment (full descriptions + apply URLs)"},
     "score":    {"desc": "LLM scoring (fit 1-10)"},
     "tailor":   {"desc": "Resume tailoring (LLM + validation)"},
@@ -108,6 +108,37 @@ def _run_discover(workers: int = 1, only: list[str] | None = None) -> dict:
             log.error("JobSpy crawl failed: %s", e)
             console.print(f"  [red]JobSpy error:[/red] {e}")
             stats["jobspy"] = f"error: {e}"
+
+    # France Travail official API (needs FRANCE_TRAVAIL_CLIENT_ID / SECRET)
+    if "francetravail" in active:
+        console.print("  [cyan]France Travail API...[/cyan]")
+        try:
+            from applypilot.discovery.francetravail import is_configured, run_francetravail_discovery
+            if not is_configured():
+                console.print("  [dim]France Travail: no API credentials in api_keys.env, skipped.[/dim]")
+                stats["francetravail"] = "skipped (no credentials)"
+            else:
+                ft = run_francetravail_discovery()
+                console.print(f"  France Travail: {ft['found']} found, {ft['new']} new, {ft['errors']} errors")
+                stats["francetravail"] = "ok" if not ft["errors"] else f"partial ({ft['errors']} errors)"
+        except Exception as e:
+            log.error("France Travail failed: %s", e)
+            console.print(f"  [red]France Travail error:[/red] {e}")
+            stats["francetravail"] = f"error: {e}"
+
+    # APEC public search web service (experimental)
+    if "apec" in active:
+        console.print("  [cyan]APEC (experimental)...[/cyan]")
+        try:
+            from applypilot.discovery.apec import run_apec_discovery
+            ap = run_apec_discovery()
+            console.print(f"  APEC: {ap['found']} found, {ap['new']} new, {ap['details']} with full text, "
+                          f"{ap['errors']} errors")
+            stats["apec"] = "ok" if not ap["errors"] else f"partial ({ap['errors']} errors)"
+        except Exception as e:
+            log.error("APEC failed: %s", e)
+            console.print(f"  [red]APEC error:[/red] {e}")
+            stats["apec"] = f"error: {e}"
 
     # Job-alert emails (HelloWork cannot be crawled; its alerts can be read)
     if "alerts" in active:

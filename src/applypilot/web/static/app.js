@@ -1025,9 +1025,11 @@ routes.settings = async (view) => {
     OPENAI_API_KEY: "Scoring, CVs, letters and email sorting.", LLM_MODEL: "e.g. gpt-6-luna", GEMINI_API_KEY: "Alternative to OpenAI.",
     LLM_URL: "Local OpenAI-compatible server instead.",
     GMAIL_ADDRESS: "Inbox to watch for replies.", GMAIL_APP_PASSWORD: "16-letter app password from myaccount.google.com/apppasswords.",
+    FRANCE_TRAVAIL_CLIENT_ID: "Optional: France Travail job offers API (free app on francetravail.io).", FRANCE_TRAVAIL_CLIENT_SECRET: "Secret of that francetravail.io application.",
   };
   const KEY_NAMES = { OPENAI_API_KEY: "OpenAI API key", GEMINI_API_KEY: "Gemini API key", LLM_MODEL: "AI model", LLM_URL: "Local model URL",
-    GMAIL_ADDRESS: "Gmail address", GMAIL_APP_PASSWORD: "Gmail app password" };
+    GMAIL_ADDRESS: "Gmail address", GMAIL_APP_PASSWORD: "Gmail app password",
+    FRANCE_TRAVAIL_CLIENT_ID: "France Travail client ID", FRANCE_TRAVAIL_CLIENT_SECRET: "France Travail client secret" };
   const PRICE_NAMES = { llm_input: "Input tokens ($ / 1M)", llm_cached_input: "Cached input ($ / 1M)", llm_output: "Output tokens ($ / 1M)",
     apply_estimate_per_success: "Form filling, per sent application ($)", apply_estimate_per_failure: "Form filling, per failed attempt ($)" };
   const check = (ok, label) => h("div", { class: "row", style: "padding:4px 0" }, ok ? h("span", { class: "chip good" }, "OK") : h("span", { class: "chip bad" }, "Missing"), label);

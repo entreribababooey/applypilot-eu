@@ -52,9 +52,11 @@ DEFAULT_UI = {
     "last_round_date": None,
 }
 RUN_DEFAULTS = {"MIN_SCORE": "7", "MAX_APPLY": "0", "WORKERS": "2", "APPLY_MODEL": "sonnet", "HEADLESS": "0"}
-SECRET_KEYS = ("OPENAI_API_KEY", "GEMINI_API_KEY", "GMAIL_APP_PASSWORD", "LLM_API_KEY")
+SECRET_KEYS = ("OPENAI_API_KEY", "GEMINI_API_KEY", "GMAIL_APP_PASSWORD", "LLM_API_KEY",
+               "FRANCE_TRAVAIL_CLIENT_SECRET")
 KNOWN_KEYS = ("OPENAI_API_KEY", "GEMINI_API_KEY", "LLM_MODEL", "LLM_URL",
-              "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD")
+              "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD",
+              "FRANCE_TRAVAIL_CLIENT_ID", "FRANCE_TRAVAIL_CLIENT_SECRET")
 
 COUNTRIES = [
     "Italy", "France", "Germany", "Netherlands", "Spain", "Portugal", "Belgium", "Ireland", "Switzerland",
