@@ -126,8 +126,13 @@ const ERR_LABEL = {
   expired: "Posting expired", not_eligible_work_auth: "Work rights", not_eligible_location: "Location",
   email_only_application: "Email-only", sso_required: "Single sign-on only", unsafe_verification: "Video / ID check",
   "missing info": "Missing info from you", no_result_line: "No result (agent stopped)",
+  requires_public_cv: "Public CV required", third_party_account_required: "Job-board account needed",
+  contract_type_mismatch: "Contract type (freelance only)",
 };
 const FAIL_HELP = {
+  requires_public_cv: "This site only accepts applications if your CV is made public / added to its CV database. The agent refused; apply by hand if you accept that.",
+  third_party_account_required: "The posting redirected to a job board or CV database that needs a new account. The agent did not create it; decide yourself, then apply by hand or skip.",
+  contract_type_mismatch: "On the application page the role turned out to be freelance / independent only, which is outside your accepted contract types.",
   duplicate_application: "The same role at this employer was already applied to through another posting, so this copy was skipped on purpose.",
   login_issue: "The employer's career site has an account under your email with a password the agent did not have. Password resets are now allowed, so a retry can get through.",
   captcha: "A CAPTCHA blocked the form. ApplyPilot paused and handed this job over for you to complete manually.",

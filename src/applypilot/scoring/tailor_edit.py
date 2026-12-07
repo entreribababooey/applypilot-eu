@@ -207,14 +207,24 @@ FABRICATION (FAIL): a tool, language, framework, platform or certification that 
 Be strict about facts only."""
 
 
-def _clean(raw: str) -> str:
+def _clean(raw: str, base: str = "") -> str:
+    """Strip code fences and sanitize LLM typography.
+
+    Lines that are byte-identical to a line of the base CV are kept as-is, so the
+    candidate's own punctuation (en dashes in entry lines, language levels...) is
+    never rewritten -- otherwise check_structure() rejects every attempt.
+    """
     text = (raw or "").strip()
     if "```" in text:
         parts = text.split("```")
         text = max(parts[1::2], key=len).strip() if len(parts) > 1 else text
         if text.lower().startswith(("text", "markdown", "plaintext")):
             text = text.split("\n", 1)[1] if "\n" in text else ""
-    text = "\n".join(sanitize_text(l) if l.strip() else "" for l in text.splitlines())
+    base_lines = {l.strip() for l in (base or "").splitlines() if l.strip()}
+    text = "\n".join(
+        (l if l.strip() in base_lines else sanitize_text(l)) if l.strip() else ""
+        for l in text.splitlines()
+    )
     return text.strip() + "\n"
 
 
@@ -238,7 +248,7 @@ def tailor_resume_edit(resume_text: str, job: dict, profile: dict, max_retries: 
         prompt = system + ("\n\n## FIX THESE ISSUES FROM THE PREVIOUS ATTEMPT:\n" + "\n".join(f"- {n}" for n in avoid[-6:]) if avoid else "")
         messages = [{"role": "system", "content": prompt},
                     {"role": "user", "content": f"BASE CV:\n{base}\n\n---\n\nTARGET JOB:\n{job_text}\n\nReturn the full edited CV text:"}]
-        text = _clean(client.chat(messages, max_tokens=3000, temperature=0.3))
+        text = _clean(client.chat(messages, max_tokens=3000, temperature=0.3), base=base)
 
         errors, reworded = check_structure(base_s, structure(text))
         report["reworded_bullets"] = reworded

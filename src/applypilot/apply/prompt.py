@@ -409,6 +409,8 @@ def _build_hard_rules(profile: dict) -> str:
 3. {name_rule}
 4. Numbers in screening answers (years with a tool, team sizes, salaries) must come from the profile or be derived from dates in the resume. Say so when you derive one. Never estimate beyond what the resume supports.
 5. Opt-ins: never follow or subscribe. On LinkedIn Easy Apply, UNTICK "Follow <company> to stay up to date with their page" before clicking Submit (it is ticked by default on the review step). Untick any pre-ticked follow, newsletter, marketing, job-alert or "share my profile with other recruiters" box. Only consent boxes that are required to submit the application stay ticked.
+6. CV visibility: NEVER make the candidate's CV or profile public, searchable or visible to other recruiters. Untick / choose "No" / "private" for any option such as "rendre mon CV visible", "CV public", "CVthèque", "talent pool / vivier", "be contacted by other companies", "share with partners", "keep my profile for future opportunities", "searchable by recruiters". If the site makes such publication MANDATORY to apply, do not accept it: output RESULT:FAILED:requires_public_cv.
+7. Accounts: creating an account on the EMPLOYER's own career site / ATS (Workday, SuccessFactors, Taleo, SmartRecruiters, Teamtailor...) is allowed when it is the only way to apply. Do NOT create a new account or profile on any other job board, aggregator or CV database (e.g. Free-Work, Monster, Jobijoba, Meteojob, Hellowork profile, Glassdoor) that the posting redirects to: output RESULT:FAILED:third_party_account_required so the candidate can decide.
 """
 
 
@@ -572,15 +574,27 @@ def build_prompt(job: dict, tailored_resume: str,
     profile_summary = _build_profile_summary(profile, job=job)
     location_check = _build_location_check(profile, search_config)
     salary_section = _build_salary_section(profile)
-    if str(profile.get("availability", {}).get("available_for_contract", "")).lower().startswith("y"):
+    _avail = profile.get("availability", {}) or {}
+    _ctypes = _avail.get("contract_types") or []
+    if isinstance(_ctypes, str):
+        _ctypes = [c.strip() for c in _ctypes.split(",") if c.strip()]
+    _ctypes_l = " ".join(str(c).lower() for c in _ctypes)
+    _freelance_words = ("freelance", "contractor", "independent", "indépendant", "independant",
+                        "portage", "auto-entrepreneur", "micro-entrepreneur")
+    if any(w in _ctypes_l for w in _freelance_words):
         contract_rule = (
-            "- Contract or freelance roles ARE acceptable according to profile.availability. "
+            "- Freelance / independent contractor roles ARE acceptable according to profile.availability.contract_types. "
             'Still NEVER fill availability calendars or marketplace "set your rate" onboarding flows.'
         )
     else:
+        accepted = ", ".join(str(c) for c in _ctypes) or "the contract types in profile.availability"
         contract_rule = (
-            '- NEVER agree to freelance/contractor rate negotiation flows, availability calendars, or "set your rate" flows. '
-            "Stick strictly to the contract types configured in profile.availability."
+            f"- Accepted contract types: {accepted}. Freelance / independent contractor work (freelance, "
+            "mission en indépendant, portage salarial, auto/micro-entrepreneur, TJM / daily-rate missions) is NOT accepted. "
+            "If the application page shows the role is ONLY freelance/independent, or the form forces you to apply as a "
+            "freelancer, stop: output RESULT:FAILED:contract_type_mismatch. If the posting lists several contract types "
+            "including an accepted one, apply for the accepted one and mention it in the review summary. "
+            'NEVER agree to rate negotiation flows, availability calendars, or "set your rate" flows.'
         )
     screening_section = _build_screening_section(profile, job=job)
     hard_rules = _build_hard_rules(profile)
@@ -730,8 +744,10 @@ def build_prompt(job: dict, tailored_resume: str,
             "   c. Keep the browser tab open on the pre-submit page (do NOT close the tab or "
             "navigate away).\n"
             "   d. Print a concise summary of what you filled between REVIEW_SUMMARY_BEGIN and "
-            "REVIEW_SUMMARY_END (current URL, uploaded files, and every key field/question answer), "
-            "then output RESULT:READY_FOR_REVIEW."
+            "REVIEW_SUMMARY_END (current URL, uploaded files, and every key field/question answer). "
+            "Also list any mismatch you noticed on the application page (years of experience required, "
+            "contract type, start date, mandatory tools the resume lacks, any account created and on which site, "
+            "any CV-visibility setting you changed), then output RESULT:READY_FOR_REVIEW."
         )
         post_submit_step = (
             "11. Review mode: do NOT click Submit. Confirm \"review_screenshot.png\" was captured, "

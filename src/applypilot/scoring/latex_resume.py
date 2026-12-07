@@ -34,13 +34,34 @@ _ESCAPES = {
     "_": r"\_", "{": r"\{", "}": r"\}", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}",
     "<": r"\textless{}", ">": r"\textgreater{}", "–": "--", "—": "---",
     "’": "'", "‘": "`", "“": "``", "”": "''", " ": "~",
+    # Symbols pdflatex (T1 + utf8) cannot typeset directly
+    "≈": r"$\approx$", "×": r"$\times$", "≥": r"$\geq$", "≤": r"$\leq$", "±": r"$\pm$",
+    "→": r"$\rightarrow$", "←": r"$\leftarrow$", "↔": r"$\leftrightarrow$",
+    "•": r"\textbullet{}", "·": r"$\cdot$", "…": r"\ldots{}", "€": "EUR", "™": r"\texttrademark{}",
+    "✓": "", "✔": "", "★": "*", "\u200b": "", "\ufeff": "",
 }
 _ESC_RE = re.compile("|".join(re.escape(k) for k in _ESCAPES))
 
 
+def _typesettable(ch: str) -> bool:
+    """True when pdflatex with T1/utf8 can render ch (ASCII, Latin-1, Latin Extended-A, Œœ etc.)."""
+    return ord(ch) < 0x250 or ch in "ŒœŠšŽžŸƒ"
+
+
 def tex(text: str) -> str:
-    """Escape plain text for LaTeX."""
-    return _ESC_RE.sub(lambda m: _ESCAPES[m.group(0)], text or "")
+    """Escape plain text for LaTeX; characters pdflatex cannot typeset are transliterated or dropped."""
+    out = _ESC_RE.sub(lambda m: _ESCAPES[m.group(0)], text or "")
+    if all(_typesettable(c) for c in out):
+        return out
+    import unicodedata
+    fixed = []
+    for c in out:
+        if _typesettable(c):
+            fixed.append(c)
+        else:
+            ascii_c = unicodedata.normalize("NFKD", c).encode("ascii", "ignore").decode()
+            fixed.append(ascii_c)
+    return "".join(fixed)
 
 
 def _pdflatex() -> str | None:
