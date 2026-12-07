@@ -569,6 +569,65 @@ def status() -> None:
 
 
 @app.command()
+def add(
+    url: str = typer.Argument(..., help="Link to the job posting (JobTeaser, referral, company site...)."),
+    title: Optional[str] = typer.Option(None, "--title", "-t", help="Job title (recommended when the page needs a login)."),
+    company: Optional[str] = typer.Option(None, "--company", "-c", help="Employer name."),
+    location: Optional[str] = typer.Option(None, "--location", "-l", help="Job location, e.g. 'Paris, France'."),
+    file: Optional[str] = typer.Option(None, "--file", "-f", help="Text file holding the job description."),
+    stdin: bool = typer.Option(False, "--stdin", help="Read the job description from standard input (macOS: pbpaste | applypilot add URL --stdin)."),
+    score: bool = typer.Option(False, "--score", help="Score this job right away (needs a description)."),
+) -> None:
+    """Add one job posting by hand, e.g. from JobTeaser or a referral."""
+    _bootstrap()
+    import sys
+
+    from applypilot.manual import ManualAddError, add_job, score_one
+
+    description = None
+    if file and stdin:
+        console.print("[red]Use --file or --stdin, not both.[/red]")
+        raise typer.Exit(code=1)
+    if file:
+        try:
+            description = Path(file).expanduser().read_text(encoding="utf-8")
+        except OSError as exc:
+            console.print(f"[red]Cannot read {file}:[/red] {exc}")
+            raise typer.Exit(code=1)
+    elif stdin:
+        description = sys.stdin.read()
+
+    try:
+        res = add_job(url, title=title, company=company, location=location, description=description)
+    except ManualAddError as exc:
+        console.print(f"[red]Not added:[/red] {exc}")
+        raise typer.Exit(code=1)
+
+    label = {"added": "[green]Added[/green]", "updated": "[green]Description added to existing job[/green]",
+             "exists": "[yellow]Already in the database[/yellow]"}[res["status"]]
+    console.print(f"{label} ({res['site']}): {res['url']}")
+    if not res["enriched"]:
+        console.print("[dim]No description yet: `applypilot run enrich` will try to read the page. "
+                      "If it needs a login (school JobTeaser), copy the posting text and run "
+                      "`pbpaste | applypilot add URL --stdin` instead.[/dim]")
+        return
+    if score:
+        try:
+            result = score_one(res["url"])
+        except ManualAddError as exc:
+            console.print(f"[red]Not scored:[/red] {exc}")
+            raise typer.Exit(code=1)
+        if result.get("score", 0) <= 0:
+            console.print(f"[red]Scoring failed:[/red] {result.get('reasoning', '')[:200]}")
+            raise typer.Exit(code=1)
+        console.print(f"[bold]Score {result['score']}/10[/bold] — {result.get('reasoning', '')}")
+        console.print("[dim]Next: `applypilot run tailor pdf --min-score 7`, then `applypilot apply --url "
+                      f"{res['url']}`[/dim]")
+    else:
+        console.print("[dim]Next: `applypilot run score tailor pdf --min-score 7` (or add --score next time).[/dim]")
+
+
+@app.command()
 def dashboard() -> None:
     """Generate and open the HTML dashboard in your browser."""
     _bootstrap()
