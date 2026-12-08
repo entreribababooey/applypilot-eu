@@ -1,4 +1,9 @@
-"""APEC (cadres / jeunes diplômés) job offers -- EXPERIMENTAL.
+"""APEC (cadres / jeunes diplômés) job offers -- EXPERIMENTAL, OFF BY DEFAULT.
+
+Tested 2026-12: apec.fr answers automated calls with an anti-bot (DataDome)
+captcha, so this source is disabled unless searches.yaml says `apec: {enabled: true}`.
+It never tries to solve or bypass that check: one blocked answer stops the run.
+For APEC offers use `applypilot add URL --stdin` (copy the posting text) instead.
 
 apec.fr's robots.txt disallows nothing; its own search page calls a public JSON
 web service (POST /cms/webservices/rechercheOffre), and each offer's text comes from
@@ -137,8 +142,9 @@ def run_apec_discovery(cfg: dict | None = None, http: httpx.Client | None = None
              "details": 0, "errors": 0}
     cfg = cfg if cfg is not None else (config.load_search_config() or {})
     ap = cfg.get("apec") or {}
-    if ap.get("enabled") is False:
-        log.info("APEC: disabled in searches.yaml; skipping.")
+    if ap.get("enabled") is not True:
+        log.info("APEC: disabled (set apec: {enabled: true} in searches.yaml to try it); skipping.")
+        stats["disabled"] = True
         return stats
     size = int(ap.get("results_per_query", 50))
     max_details = int(ap.get("max_details", 120))
@@ -165,6 +171,13 @@ def run_apec_discovery(cfg: dict | None = None, http: httpx.Client | None = None
             consecutive_failures += 1
             log.error("APEC [%s] request error: %s", query, e)
             continue
+        if "captcha-delivery.com" in resp.text[:2000] or "datadome" in resp.headers.get("server", "").lower():
+            stats["errors"] += 1
+            stats["blocked"] = True
+            log.error("APEC: the site answered with an anti-bot captcha (DataDome). Automated search is not "
+                      "possible and will not be forced; set apec: {enabled: false} in searches.yaml and add "
+                      "APEC offers with `applypilot add URL --stdin`.")
+            break
         if resp.status_code != 200:
             stats["errors"] += 1
             consecutive_failures += 1

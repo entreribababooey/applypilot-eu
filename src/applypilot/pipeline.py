@@ -132,9 +132,17 @@ def _run_discover(workers: int = 1, only: list[str] | None = None) -> dict:
         try:
             from applypilot.discovery.apec import run_apec_discovery
             ap = run_apec_discovery()
-            console.print(f"  APEC: {ap['found']} found, {ap['new']} new, {ap['details']} with full text, "
-                          f"{ap['errors']} errors")
-            stats["apec"] = "ok" if not ap["errors"] else f"partial ({ap['errors']} errors)"
+            if ap.get("disabled"):
+                console.print("  [dim]APEC: disabled in searches.yaml, skipped.[/dim]")
+                stats["apec"] = "skipped (disabled)"
+            elif ap.get("blocked"):
+                console.print("  [yellow]APEC: blocked by the site's anti-bot check. Set apec: {enabled: false} "
+                              "and use `applypilot add URL --stdin` for APEC offers.[/yellow]")
+                stats["apec"] = "skipped (blocked by anti-bot)"
+            else:
+                console.print(f"  APEC: {ap['found']} found, {ap['new']} new, {ap['details']} with full text, "
+                              f"{ap['errors']} errors")
+                stats["apec"] = "ok" if not ap["errors"] else f"partial ({ap['errors']} errors)"
         except Exception as e:
             log.error("APEC failed: %s", e)
             console.print(f"  [red]APEC error:[/red] {e}")
