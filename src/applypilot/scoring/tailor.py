@@ -557,6 +557,10 @@ def run_tailoring(min_score: int = 7, limit: int = 20,
     Returns:
         {"approved": int, "failed": int, "errors": int, "elapsed": float}
     """
+    from applypilot.client import fixed_resume_mode, run_fixed_tailoring
+    if fixed_resume_mode():
+        return run_fixed_tailoring(min_score=min_score)
+
     profile = load_profile()
     resume_cache: dict[str, str] = {}  # base resume text per language (en / fr / it)
     conn = get_connection()

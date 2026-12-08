@@ -430,6 +430,11 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
     Returns:
         {"scored": int, "errors": int, "elapsed": float, "distribution": list}
     """
+    try:
+        from applypilot.client import apply_client_filters
+        apply_client_filters()
+    except Exception as e:  # never block scoring on a client-rules problem
+        log.error("Client rules failed: %s", e)
     resume_text = RESUME_PATH.read_text(encoding="utf-8")
     conn = get_connection()
 
@@ -480,6 +485,12 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
              datetime.now(timezone.utc).isoformat(), result["url"]),
         )
         conn.commit()
+
+    try:
+        from applypilot.client import compute_priority
+        compute_priority(conn)
+    except Exception as e:
+        log.error("Client priority failed: %s", e)
 
     elapsed = time.time() - t0
     log.info("Done: %d scored in %.1fs (%.1f jobs/sec)", len(results), elapsed, len(results) / elapsed if elapsed > 0 else 0)

@@ -86,10 +86,11 @@ def add_job(url: str, title: str | None = None, company: str | None = None,
     row = conn.execute("SELECT title, full_description FROM jobs WHERE url = ?", (url,)).fetchone()
     if row is None:
         conn.execute(
-            "INSERT INTO jobs (url, title, description, location, site, strategy, discovered_at, "
-            "full_description, application_url, detail_scraped_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO jobs (url, title, description, location, site, company, strategy, discovered_at, "
+            "full_description, application_url, detail_scraped_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (url, (title or "").strip() or None, desc[:500] or None, (location or "").strip() or None,
-             site, "manual", now, full, url if full else None, now if full else None),
+             site, (company or "").strip() or None, "manual", now, full, url if full else None,
+             now if full else None),
         )
         conn.commit()
         return {"status": "added", "url": url, "site": site, "enriched": bool(full)}

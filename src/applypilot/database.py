@@ -153,6 +153,7 @@ _ALL_COLUMNS: dict[str, str] = {
     "description": "TEXT",
     "location": "TEXT",
     "site": "TEXT",
+    "company": "TEXT",
     "strategy": "TEXT",
     "discovered_at": "TEXT",
     # Enrichment
@@ -162,6 +163,7 @@ _ALL_COLUMNS: dict[str, str] = {
     "detail_error": "TEXT",
     # Scoring
     "fit_score": "INTEGER",
+    "priority_rank": "INTEGER",
     "score_reasoning": "TEXT",
     "scored_at": "TEXT",
     # Tailoring
@@ -358,10 +360,10 @@ def store_jobs(conn: sqlite3.Connection, jobs: list[dict],
             continue
         try:
             conn.execute(
-                "INSERT INTO jobs (url, title, salary, description, location, site, strategy, discovered_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO jobs (url, title, salary, description, location, site, company, strategy, discovered_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (url, job.get("title"), job.get("salary"), job.get("description"),
-                 job.get("location"), site, strategy, now),
+                 job.get("location"), site, (job.get("company") or None), strategy, now),
             )
             new += 1
         except sqlite3.IntegrityError:

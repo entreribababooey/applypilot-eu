@@ -209,7 +209,7 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                       WHERE j2.apply_status = 'in_progress'
                         AND lower(trim(j2.title)) = lower(trim(jobs.title))
                   )
-                ORDER BY fit_score DESC, url
+                ORDER BY (priority_rank IS NULL), priority_rank, fit_score DESC, url
                 LIMIT 1
             """, [config.DEFAULTS["max_apply_attempts"]] + params).fetchone()
 
@@ -1010,6 +1010,11 @@ def main(limit: int = 1, target_url: str | None = None,
         _detached_workers.clear()
 
     config.ensure_dirs()
+    try:
+        from applypilot.client import compute_priority
+        compute_priority()
+    except Exception as e:
+        logger.error("Client priority failed: %s", e)
     console = Console()
 
     effective_limit = 0 if continuous else limit

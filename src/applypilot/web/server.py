@@ -1627,6 +1627,155 @@ def index():
     return FileResponse(STATIC / "index.html")
 
 
+# clients (apply for someone else) ----------------------------------------
+
+CLIENT_PROCS: dict[str, dict] = {}     # slug -> {"run": Popen, "log": path, "ui": Popen, "port": int}
+CLIENT_UPLOAD_LIMIT = 15 * 1024 * 1024
+
+
+def _client_dir(slug: str) -> Path:
+    from applypilot.client_setup import CLIENTS_ROOT, slugify
+    try:
+        folder = CLIENTS_ROOT / slugify(slug)
+    except ValueError:
+        raise HTTPException(400, "bad client name")
+    if not (folder / "profile.json").exists():
+        raise HTTPException(404, "client not found")
+    return folder
+
+
+def _client_child_env(folder: Path) -> dict:
+    env = child_env()
+    env["APPLYPILOT_DIR"] = str(folder)
+    return env
+
+
+def _b64(data: dict, key: str) -> bytes:
+    raw = data.get(key) or ""
+    if "," in raw[:100]:
+        raw = raw.split(",", 1)[1]          # data: URL prefix
+    try:
+        out = base64.b64decode(raw, validate=False)
+    except Exception:
+        raise HTTPException(400, f"{key}: not a valid file")
+    if not out:
+        raise HTTPException(400, f"{key}: file missing")
+    if len(out) > CLIENT_UPLOAD_LIMIT:
+        raise HTTPException(400, f"{key}: file larger than 15 MB")
+    return out
+
+
+def _client_status(slug: str) -> dict:
+    proc = CLIENT_PROCS.get(slug) or {}
+    run, ui = proc.get("run"), proc.get("ui")
+    return {"running": bool(run and run.poll() is None),
+            "exit_code": run.poll() if run else None,
+            "console_url": f"http://127.0.0.1:{proc['port']}" if ui and ui.poll() is None else None}
+
+
+@app.get("/api/clients")
+def clients_list():
+    from applypilot.client_setup import CLIENTS_ROOT, list_clients
+    items = list_clients()
+    for c in items:
+        c.update(_client_status(c["slug"]))
+        dbp = CLIENTS_ROOT / c["slug"] / "applypilot.db"
+        c["jobs"] = None
+        if dbp.exists():
+            try:
+                with sqlite3.connect(dbp) as conn:
+                    c["jobs"] = dict(zip(("total", "kept", "ready", "review", "applied"), conn.execute(
+                        "SELECT count(*), coalesce(sum(score_reasoning IS NULL OR score_reasoning NOT LIKE 'EXCLUDED%'),0), "
+                        "coalesce(sum(tailored_resume_path IS NOT NULL AND apply_status IS NULL),0), "
+                        "coalesce(sum(apply_status='ready_for_review'),0), coalesce(sum(apply_status='applied'),0) "
+                        "FROM jobs").fetchone()))
+            except sqlite3.Error:
+                pass
+    return {"root": str(CLIENTS_ROOT), "items": items}
+
+
+@app.post("/api/clients")
+def clients_create(data: dict = Body(...)):
+    from applypilot.client_setup import ClientSetupError, create_client
+
+    def num(key):
+        v = str(data.get(key) or "").replace(" ", "").replace("\u00a0", "")
+        if not v:
+            return None
+        if not v.isdigit():
+            raise HTTPException(400, f"{key} must be a whole number of euros per year")
+        return int(v)
+
+    facts = {k: str(v).strip() for k, v in (data.get("facts") or {}).items() if str(v or "").strip()}
+    try:
+        res = create_client(
+            str(data.get("name") or ""), _b64(data, "resume_b64"), _b64(data, "companies_b64"),
+            str(data.get("companies_filename") or "companies.csv"), str(data.get("locations") or ""),
+            num("salary_min"), num("salary_max"), facts, overwrite=bool(data.get("overwrite")),
+        )
+    except ClientSetupError as e:
+        raise HTTPException(400, str(e))
+    return res
+
+
+@app.post("/api/clients/{slug}/start")
+def clients_start(slug: str, data: dict = Body(default={})):
+    folder = _client_dir(slug)
+    if _client_status(slug)["running"]:
+        raise HTTPException(409, "a search is already running for this client")
+    stages = [s for s in (data.get("stages") or ["discover", "score", "tailor"])
+              if s in ("discover", "enrich", "score", "tailor")]
+    log_dir = folder / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"client-run-{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+    fh = open(log_path, "w", encoding="utf-8")
+    cmd = [sys.executable, "-m", "applypilot.cli", "run", *stages, "--min-score", str(int(data.get("min_score") or 6))]
+    if "discover" in stages:
+        cmd += ["--only", "jobspy,francetravail"]   # the sources that search by keyword + location
+    proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                            env=_client_child_env(folder), cwd=str(folder))
+    CLIENT_PROCS.setdefault(slug, {}).update({"run": proc, "log": str(log_path)})
+    return {"started": True, "log": str(log_path), "cmd": " ".join(cmd[2:])}
+
+
+@app.post("/api/clients/{slug}/stop")
+def clients_stop(slug: str):
+    proc = (CLIENT_PROCS.get(slug) or {}).get("run")
+    if proc and proc.poll() is None:
+        proc.terminate()
+    return {"stopped": True}
+
+
+@app.get("/api/clients/{slug}/log")
+def clients_log(slug: str):
+    _client_dir(slug)
+    path = (CLIENT_PROCS.get(slug) or {}).get("log")
+    text = ""
+    if path and Path(path).exists():
+        text = Path(path).read_text(encoding="utf-8", errors="replace")[-12000:]
+    return {"log": text, **_client_status(slug)}
+
+
+@app.post("/api/clients/{slug}/console")
+def clients_console(slug: str):
+    folder = _client_dir(slug)
+    state = CLIENT_PROCS.setdefault(slug, {})
+    ui = state.get("ui")
+    if ui and ui.poll() is None:
+        return {"url": f"http://127.0.0.1:{state['port']}"}
+    used = {s.get("port") for s in CLIENT_PROCS.values() if s.get("ui") and s["ui"].poll() is None}
+    port = next(p for p in range(8766, 8800) if p not in used)
+    log_dir = folder / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    fh = open(log_dir / "client-console.log", "a", encoding="utf-8")
+    state["ui"] = subprocess.Popen([sys.executable, "-m", "applypilot.cli", "ui", "--port", str(port), "--no-open"],
+                                   stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                   env=_client_child_env(folder), cwd=str(folder))
+    state["port"] = port
+    time.sleep(2.0)
+    return {"url": f"http://127.0.0.1:{port}"}
+
+
 def serve(host: str = "127.0.0.1", port: int = 8765) -> None:
     import uvicorn
     uvicorn.run(app, host=host, port=port, log_level="warning")

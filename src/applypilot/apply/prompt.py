@@ -615,7 +615,14 @@ def build_prompt(job: dict, tailored_resume: str,
             f"based in {city}" if city else "",
         ) if part
     ) or "motivated to discuss how the candidate's background fits the team"
-    if not cover_letter_text:
+    from applypilot.client import fixed_resume_mode
+    if not cover_letter_text and fixed_resume_mode(profile):
+        cl_display = (
+            "NONE. This candidate applies with his own resume only and no cover letter is written for him.\n"
+            "Optional cover-letter field -> leave it empty. If the form REQUIRES a cover letter (cannot submit "
+            "without one), stop and output RESULT:FAILED:cover_letter_required. Never write a letter yourself."
+        )
+    elif not cover_letter_text:
         cl_display = (
             "NOT WRITTEN YET. Cover letters are produced only when an application has a place for one.\n"
             "If this form has a cover-letter field or upload (required OR optional), run this command with the "

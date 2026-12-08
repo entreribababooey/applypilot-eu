@@ -228,6 +228,10 @@ def _run_tailor(min_score: int = 7, validation_mode: str = "normal") -> dict:
 def _run_cover(min_score: int = 7, validation_mode: str = "normal") -> dict:
     """Stage: Cover letter generation."""
     try:
+        from applypilot.client import fixed_resume_mode
+        if fixed_resume_mode():
+            log.info("Fixed-resume mode: no AI cover letters.")
+            return {"status": "ok"}
         from applypilot.scoring.cover_letter import run_cover_letters
         run_cover_letters(min_score=min_score, validation_mode=validation_mode, limit=0)  # 0 = no cap
         return {"status": "ok"}

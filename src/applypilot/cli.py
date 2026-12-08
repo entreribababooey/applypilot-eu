@@ -435,6 +435,10 @@ def cover_letter(
     so letters are not produced in bulk. Prints COVER_LETTER_PDF=, COVER_LETTER_TXT= and the text.
     """
     _bootstrap()
+    from applypilot.client import fixed_resume_mode
+    if fixed_resume_mode():
+        typer.echo("COVER_LETTER_ERROR=disabled: this candidate applies with his own resume only (fixed-resume mode)")
+        raise typer.Exit(code=1)
     from applypilot.scoring.cover_letter import generate_for_job
     try:
         r = generate_for_job(url, validation_mode="strict", dest_dir=dest)
@@ -755,6 +759,118 @@ def doctor() -> None:
         console.print("[dim]  → Tier 3 unlocks: auto-apply (needs Claude Code CLI + Chrome + Node.js)[/dim]")
 
     console.print()
+
+
+# ── Client mode ─────────────────────────────────────────────────────────────
+client_app = typer.Typer(help="Apply for a client: his own resume (never edited), company list, locations, salary.")
+app.add_typer(client_app, name="client")
+
+
+def _client_folder(name: str) -> Path:
+    from applypilot.client_setup import CLIENTS_ROOT, slugify
+    folder = CLIENTS_ROOT / slugify(name)
+    if not (folder / "profile.json").exists():
+        console.print(f"[red]No client '{name}' in {CLIENTS_ROOT}.[/red] See `applypilot client list`.")
+        raise typer.Exit(code=1)
+    return folder
+
+
+def _client_env(folder: Path) -> dict:
+    import os
+    env = os.environ.copy()
+    env["APPLYPILOT_DIR"] = str(folder)
+    env.pop("CLAUDECODE", None)
+    env.pop("CLAUDE_CODE_ENTRYPOINT", None)
+    return env
+
+
+@client_app.command("new")
+def client_new(
+    name: str = typer.Argument(..., help="Client name, e.g. 'Jean Dupont'."),
+    resume: str = typer.Option(..., "--resume", "-r", help="The client's resume (PDF). Used as is, never edited."),
+    companies: str = typer.Option(..., "--companies", "-c", help="Company list: .xlsx/.csv/.txt with a name column and a rank column."),
+    locations: str = typer.Option(..., "--locations", "-l", help="Ordered, ';'-separated, e.g. 'Paris, France; Lyon; Germany'."),
+    salary: str = typer.Option("", "--salary", "-s", help="EUR gross per year: '45000-60000' or '45000'."),
+    fact: list[str] = typer.Option([], "--fact", "-f", help="Profile fact key=value (repeat): email, phone, salutation, "
+                                   "work_authorization, require_sponsorship, earliest_start_date, ..."),
+    overwrite: bool = typer.Option(False, "--overwrite", help="Replace an existing client with the same name."),
+) -> None:
+    """Create a client workspace in one step (the LLM reads the resume once for profile + keywords)."""
+    _bootstrap()
+    import re as _re
+    from applypilot.client_setup import ClientSetupError, create_client
+    m = _re.fullmatch(r"\s*(\d+)\s*(?:[-–]\s*(\d+))?\s*", salary or "")
+    if salary and not m:
+        console.print("[red]--salary must look like 45000-60000 or 45000[/red]")
+        raise typer.Exit(code=1)
+    smin = int(m.group(1)) if m else None
+    smax = int(m.group(2)) if m and m.group(2) else smin
+    facts = {}
+    for item in fact:
+        if "=" not in item:
+            console.print(f"[red]--fact needs key=value, got {item!r}[/red]")
+            raise typer.Exit(code=1)
+        k, v = item.split("=", 1)
+        facts[k.strip()] = v.strip()
+    try:
+        res = create_client(name, Path(resume).expanduser().read_bytes(), Path(companies).expanduser().read_bytes(),
+                            Path(companies).name, locations, smin, smax, facts, overwrite=overwrite)
+    except (ClientSetupError, OSError) as exc:
+        console.print(f"[red]Client not created:[/red] {exc}")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Client created:[/green] {res['folder']}")
+    console.print(f"  Companies: {res['companies']} ({res['ranked']} with a rank) · Locations: {', '.join(res['locations'])}")
+    console.print(f"  Search keywords: {', '.join(res['queries'])}")
+    if res["missing_facts"]:
+        console.print(f"[yellow]  Still missing (forms will stop on these): {', '.join(res['missing_facts'])}[/yellow]")
+        console.print(f"  Edit them with: applypilot client ui {res['slug']}  (Profile page)")
+    console.print(f"Next: applypilot client run {res['slug']} discover score tailor")
+
+
+@client_app.command("list")
+def client_list() -> None:
+    """List client workspaces."""
+    from applypilot.client_setup import CLIENTS_ROOT, list_clients
+    items = list_clients()
+    if not items:
+        console.print(f"No clients yet in {CLIENTS_ROOT}.")
+        return
+    for c in items:
+        missing = f" · missing: {', '.join(c['missing_facts'])}" if c.get("missing_facts") else ""
+        console.print(f"[bold]{c['slug']}[/bold] ({c.get('name')}) · {c.get('companies')} companies · "
+                      f"{', '.join(c.get('locations') or [])}{missing}")
+
+
+@client_app.command("run", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def client_run(ctx: typer.Context, name: str = typer.Argument(..., help="Client name.")) -> None:
+    """Run any `applypilot run` stages for a client, e.g. `applypilot client run jean discover score tailor`."""
+    import subprocess
+    import sys
+    folder = _client_folder(name)
+    stages = list(ctx.args) or ["discover", "score", "tailor", "--min-score", "6", "--only", "jobspy,francetravail"]
+    raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", "run", *stages],
+                                          env=_client_env(folder)))
+
+
+@client_app.command("apply", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def client_apply(ctx: typer.Context, name: str = typer.Argument(..., help="Client name.")) -> None:
+    """`applypilot apply` for a client (review mode as usual), e.g. `applypilot client apply jean --limit 1`."""
+    import subprocess
+    import sys
+    folder = _client_folder(name)
+    raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", "apply", *ctx.args],
+                                          env=_client_env(folder)))
+
+
+@client_app.command("ui")
+def client_ui(name: str = typer.Argument(..., help="Client name."),
+              port: int = typer.Option(8766, "--port", "-p", help="Port (your own console uses 8765).")) -> None:
+    """Open the client's own console (postings, review queue, profile) on another port."""
+    import subprocess
+    import sys
+    folder = _client_folder(name)
+    raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", "ui", "--port", str(port)],
+                                          env=_client_env(folder)))
 
 
 if __name__ == "__main__":

@@ -1099,3 +1099,103 @@ routes.costs = async (view) => {
 // ── boot ───────────────────────────────────────────────────────────────
 pollSide();
 navigate();
+
+// ── Clients (apply for someone else) ───────────────────────────────────
+function fileToB64(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result));
+    r.onerror = () => reject(new Error("could not read " + file.name));
+    r.readAsDataURL(file);
+  });
+}
+
+routes.clients = async (view) => {
+  const field = (label, input, hint, wide) => h("label", { class: "f" + (wide ? " wide" : "") }, label, input, hint && h("span", { class: "h" }, hint));
+  const inp = (attrs = {}) => h("input", { type: "text", ...attrs });
+  const f = {
+    name: inp({ placeholder: "Jean Dupont" }),
+    resume: h("input", { type: "file", accept: ".pdf,application/pdf" }),
+    companies: h("input", { type: "file", accept: ".xlsx,.xls,.csv,.txt" }),
+    locations: h("textarea", { rows: 3, placeholder: "Paris, France\nLyon\nGermany" }),
+    smin: inp({ inputmode: "numeric", placeholder: "45000" }),
+    smax: inp({ inputmode: "numeric", placeholder: "60000" }),
+    email: inp({ type: "email" }), phone: inp(),
+    salutation: h("select", {}, h("option", { value: "" }, "—"), h("option", { value: "M." }, "M. / Mr"), h("option", { value: "Mme" }, "Mme / Ms")),
+    work_authorization: inp({ placeholder: "e.g. EU citizen, authorised to work in France" }),
+    require_sponsorship: h("select", {}, h("option", { value: "" }, "—"), h("option", { value: "No" }, "No"), h("option", { value: "Yes" }, "Yes")),
+    earliest_start_date: inp({ placeholder: "e.g. 1 March 2027 / immediately" }),
+    relocation: inp({ placeholder: "e.g. open to relocate within France" }),
+  };
+  const result = h("div");
+  const list = h("div");
+  const submit = h("button", { class: "btn primary", type: "button" }, "上传并创建客户 / Create client");
+
+  submit.onclick = async () => {
+    try {
+      if (!f.name.value.trim()) throw new Error("Client name is required");
+      if (!f.resume.files[0]) throw new Error("Choose the client's resume (PDF)");
+      if (!f.companies.files[0]) throw new Error("Choose the company list (Excel / CSV)");
+      if (!f.locations.value.trim()) throw new Error("Give at least one city or country");
+      submit.disabled = true; submit.textContent = "Reading the resume… (up to a minute)";
+      const facts = {};
+      for (const k of ["email", "phone", "salutation", "work_authorization", "require_sponsorship", "earliest_start_date", "relocation"]) facts[k] = f[k].value.trim();
+      const res = await api("/api/clients", { method: "POST", body: {
+        name: f.name.value.trim(), resume_b64: await fileToB64(f.resume.files[0]),
+        companies_b64: await fileToB64(f.companies.files[0]), companies_filename: f.companies.files[0].name,
+        locations: f.locations.value, salary_min: f.smin.value.trim(), salary_max: f.smax.value.trim(), facts,
+      } });
+      mount(result, h("div", { class: "callout info" },
+        h("b", {}, `Client "${res.name}" created`), h("br"),
+        `${res.companies} companies (${res.ranked} with a rank) · ${res.locations.join(" · ")}`, h("br"),
+        "Search keywords drawn from the resume: ", res.queries.join(", "),
+        res.missing_facts.length ? [h("br"), h("b", {}, "Still missing (forms will stop on these): "), res.missing_facts.join(", "),
+          " — fill them in the client's console, Profile page."] : null));
+      toast("Client created"); loadList();
+    } catch (e) { toast(e.message, true); }
+    finally { submit.disabled = false; submit.textContent = "上传并创建客户 / Create client"; }
+  };
+
+  const logBox = h("pre", { class: "log tall", style: "display:none" });
+  async function showLog(slug) {
+    logBox.style.display = "block";
+    const d = await api(`/api/clients/${slug}/log`);
+    logBox.textContent = (d.running ? "[running]\n" : `[finished${d.exit_code != null ? ", exit " + d.exit_code : ""}]\n`) + (d.log || "(no log yet)");
+    keepScroll(logBox, "client-log-" + slug);
+  }
+  async function loadList() {
+    const d = await api("/api/clients");
+    mount(list, d.items.length ? d.items.map((c) => h("div", { class: "card", style: "padding:14px;margin-bottom:10px" },
+      h("div", { class: "row", style: "gap:8px;flex-wrap:wrap" },
+        h("b", {}, c.name || c.slug), h("span", { class: "muted small" }, c.folder),
+        c.running ? h("span", { class: "chip info" }, "searching…") : null,
+        h("span", { class: "spacer" }),
+        h("button", { class: "btn sm primary", onclick: async () => { try { await api(`/api/clients/${c.slug}/start`, { method: "POST", body: {} }); toast("Search started"); loadList(); showLog(c.slug); } catch (e) { toast(e.message, true); } } }, "开始搜索 / Search & rank"),
+        c.running ? h("button", { class: "btn sm", onclick: async () => { await api(`/api/clients/${c.slug}/stop`, { method: "POST" }); loadList(); } }, "Stop") : null,
+        h("button", { class: "btn sm", onclick: () => showLog(c.slug) }, "Log"),
+        h("button", { class: "btn sm", onclick: async () => { try { const r = await api(`/api/clients/${c.slug}/console`, { method: "POST" }); window.open(r.url, "_blank"); } catch (e) { toast(e.message, true); } } }, "打开客户控制台 / Open console")),
+      h("div", { class: "small", style: "margin-top:6px" },
+        `${c.companies} companies · ${(c.locations || []).join(" · ")} · salary ${c.salary && c.salary[0] ? c.salary.filter(Boolean).join("–") + " €" : "—"}`,
+        c.jobs ? ` · ${c.jobs.total} postings found, ${c.jobs.kept} on the list, ${c.jobs.ready} ready, ${c.jobs.review} 待确认, ${c.jobs.applied} applied` : " · no search yet"),
+      c.missing_facts && c.missing_facts.length ? h("div", { class: "small", style: "margin-top:4px;color:var(--bad)" }, "Missing: " + c.missing_facts.join(", ")) : null))
+      : h("p", { class: "muted" }, `No clients yet. They are stored in ${d.root}.`));
+  }
+
+  mount(view,
+    h("div", { class: "head" }, h("div", {}, h("h1", {}, "客户 / Clients"),
+      h("p", { class: "sub" }, "Apply for a client with his own resume (never edited by AI), his company list (only these companies, ordered by Fortune Global 500 rank), his locations and his salary range. Each client has a separate folder, database and browser."))),
+    h("div", { class: "form-section" },
+      h("div", { class: "intro" }, h("h3", {}, "New client"), h("p", {}, "Upload once. The AI reads the resume one time to draft the profile and the search keywords; the PDF itself is sent as is.")),
+      h("div", { class: "fields" },
+        field("Client name", f.name), field("Resume (PDF)", f.resume, "Sent unchanged with every application."),
+        field("Company list", f.companies, "Excel or CSV: a column with the company name and a column with its Fortune Global 500 rank (optional: aliases).", true),
+        field("Locations, in order of preference", f.locations, "One per line: city, country — or just a country.", true),
+        field("Minimum salary (EUR gross / year)", f.smin, "Postings that state a lower maximum are skipped."), field("Maximum salary", f.smax),
+        field("Email used for applications", f.email), field("Phone", f.phone), field("Salutation", f.salutation),
+        field("Work authorization", f.work_authorization, null, true), field("Needs visa sponsorship?", f.require_sponsorship),
+        field("Earliest start date", f.earliest_start_date), field("Relocation", f.relocation, null, true),
+        h("div", { class: "wide" }, submit), h("div", { class: "wide" }, result))),
+    h("div", { class: "section" }, h("h2", {}, "Clients"), list, logBox));
+  await loadList();
+  every(5000, () => loadList().catch(() => {}));
+};
