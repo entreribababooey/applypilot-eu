@@ -345,15 +345,16 @@ def build_searches(queries: list[str], company_names: list[str], locations: list
     return {
         "defaults": {"country_indeed": locations[0]["country_indeed"], "results_per_site": 20, "hours_old": 168},
         "sites": ["indeed", "linkedin"],
-        "queries": ([{"query": q, "tier": 1} for q in queries]
-                    + [{"query": c, "tier": 2} for c in company_names]),
+        # Company-only client: discovery searches each listed company by name (client.search_by);
+        # these keyword queries are kept for reference and used only if search_by is "keywords".
+        "queries": [{"query": q, "tier": 1} for q in queries],
         "locations": jobspy_locations,
         "location_accept": accept,
         "location_remote_only": [],
         "location_reject_non_remote": ["on-site only", "onsite only"],
         "location": {"primary": locations[0]["location"],
                      "accept_patterns": [loc["location"] for loc in locations]},
-        **({"francetravail": {"departements": ["75", "92", "93", "94", "69"], "type_contrat": ["CDI", "CDD"],
+        **({"francetravail": {"type_contrat": ["CDI", "CDD"],
                                "max_per_query": 150}} if french else {}),
         "apec": {"enabled": False},
         "workday_max_tier": 1,
@@ -361,6 +362,7 @@ def build_searches(queries: list[str], company_names: list[str], locations: list
         "client": {
             "companies": companies,
             "companies_only": True,
+            "search_by": "company",          # "company" = search each listed company; "keywords" = search the queries
             "locations": [loc["city"] or loc["country"] for loc in locations],
             "salary_min": salary_min,
             "salary_max": salary_max,
@@ -405,6 +407,12 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes, companies
     if not queries:
         raise ClientSetupError("no search keywords could be drawn from the resume")
     profile = build_profile(draft, facts or {}, salary_min, salary_max, [l["country"] for l in locs])
+    # The keywords judge the job content at scoring time (searching is done by company name)
+    roles = list(profile["scoring"]["target_roles"])
+    for q in queries:
+        if q.lower() not in {r.lower() for r in roles}:
+            roles.append(q)
+    profile["scoring"]["target_roles"] = roles
     searches = build_searches(queries, [c["name"] for c in companies], locs, companies, salary_min, salary_max)
 
     folder.mkdir(parents=True, exist_ok=True)

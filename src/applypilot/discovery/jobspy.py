@@ -391,7 +391,8 @@ def _full_crawl(
         sites = ["indeed", "linkedin", "zip_recruiter"]
 
     # Build search combinations from config
-    queries = search_cfg.get("queries", [])
+    from applypilot.client import search_queries
+    queries = search_queries(search_cfg)
     locs = search_cfg.get("locations", [])
     defaults = search_cfg.get("defaults", {})
     glassdoor_map = search_cfg.get("glassdoor_location_map", {})

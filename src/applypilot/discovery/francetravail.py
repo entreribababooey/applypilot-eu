@@ -203,13 +203,21 @@ def run_francetravail_discovery(cfg: dict | None = None, client: _Client | None 
         client = _Client(*creds)
     cfg = cfg if cfg is not None else (config.load_search_config() or {})
     ft = cfg.get("francetravail") or {}
-    depts = [str(d) for d in (ft.get("departements") or DEFAULT_DEPTS)]
+    from applypilot.client import francetravail_departements, search_queries
+    client_depts = francetravail_departements(cfg)
+    if client_depts is False:
+        log.info("France Travail: the client has no location in France; skipping.")
+        return stats
+    if client_depts is not None:
+        depts = client_depts                     # [] = whole of France
+    else:
+        depts = [str(d) for d in (ft.get("departements") or DEFAULT_DEPTS)]
     contracts = [str(c) for c in (ft.get("type_contrat") or DEFAULT_CONTRACTS)]
     max_per_query = min(int(ft.get("max_per_query", PAGE_SIZE)), API_CEILING)
     days = _window_days(cfg)
     accept = cfg.get("location_accept") or []
     reject = cfg.get("location_reject_non_remote") or []
-    queries = [q["query"] if isinstance(q, dict) else str(q) for q in cfg.get("queries") or []]
+    queries = [q["query"] if isinstance(q, dict) else str(q) for q in search_queries(cfg)]
     conn = conn or get_connection()
     now = datetime.now(timezone.utc).isoformat()
 

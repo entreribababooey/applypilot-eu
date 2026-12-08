@@ -74,6 +74,55 @@ def fixed_resume_mode(profile: dict | None = None) -> bool:
     return str((profile or {}).get("resume_mode", "")).lower() == "fixed"
 
 
+def search_queries(cfg: dict) -> list[dict]:
+    """Queries to search. With a company-only client, search each listed company by name
+    (keywords are not used for searching: they would pull in the whole market, which the
+    company rule then throws away). Otherwise the queries of searches.yaml."""
+    settings = client_settings(cfg)
+    if settings and settings.get("companies_only", True) and settings.get("companies") \
+            and settings.get("search_by", "company") == "company":
+        out, seen = [], set()
+        for item in settings["companies"]:
+            name = (item.get("name") if isinstance(item, dict) else str(item)) or ""
+            if name.strip() and name.strip().lower() not in seen:
+                seen.add(name.strip().lower())
+                out.append({"query": name.strip(), "tier": 1})
+        return out
+    return list(cfg.get("queries") or [])
+
+
+# City / region -> France Travail département codes
+_DEPTS = {
+    "paris": ["75", "92", "93", "94"], "ile de france": ["75", "77", "78", "91", "92", "93", "94", "95"],
+    "la defense": ["92"], "lyon": ["69"], "marseille": ["13"], "toulouse": ["31"], "nice": ["06"],
+    "nantes": ["44"], "strasbourg": ["67"], "montpellier": ["34"], "bordeaux": ["33"], "lille": ["59"],
+    "rennes": ["35"], "grenoble": ["38"], "aix en provence": ["13"], "sophia antipolis": ["06"],
+}
+
+
+def francetravail_departements(cfg: dict) -> list[str] | None | bool:
+    """Départements for a client's French cities; [] = the whole of France; None = not a client;
+    False = the client has no location in France (France Travail is skipped)."""
+    settings = client_settings(cfg)
+    if not settings:
+        return None
+    from applypilot.client_setup import _fold
+    depts: list[str] = []
+    in_france = False
+    for loc in cfg.get("locations") or []:
+        label = loc.get("location", "") if isinstance(loc, dict) else str(loc)
+        if (loc.get("country_indeed") if isinstance(loc, dict) else "france") != "france":
+            continue
+        in_france = True
+        city = _fold(label.split(",")[0])
+        if city in ("france", ""):
+            return []                           # a France-wide location: no département filter
+        for d in _DEPTS.get(city, []):
+            if d not in depts:
+                depts.append(d)
+    return depts if in_france else False
+
+
 # ── company matching ─────────────────────────────────────────────────────────
 
 def normalize_company(name: str | None) -> str:
