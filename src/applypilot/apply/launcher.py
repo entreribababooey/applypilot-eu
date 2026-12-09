@@ -947,6 +947,12 @@ def worker_loop(worker_id: int = 0, limit: int = 1,
                 applied += 1
                 update_state(worker_id, jobs_applied=applied,
                              jobs_done=applied + failed)
+            elif "not_on_company_site" in result:
+                mark_result(job["url"], "manual",
+                            "not_on_company_site: only on a job board that needs an account; apply by hand",
+                            duration_ms=duration_ms)
+                failed += 1
+                update_state(worker_id, jobs_failed=failed, jobs_done=applied + failed)
             else:
                 reason = result.split(":", 1)[-1] if ":" in result else result
                 mark_result(job["url"], "failed", reason,

@@ -598,6 +598,17 @@ def build_prompt(job: dict, tailored_resume: str,
         )
     screening_section = _build_screening_section(profile, job=job)
     hard_rules = _build_hard_rules(profile)
+    from applypilot.client import fixed_resume_mode as _fixed_mode
+    if _fixed_mode(profile):
+        hard_rules += (
+            "8. Job boards (LinkedIn, Indeed, Welcome to the Jungle...): NEVER sign in to, or create, an account on a job "
+            "board; this candidate has none. If the posting can only be applied to through a job-board account (sign-in "
+            "wall, LinkedIn Easy Apply), find the SAME position on the employer's official careers site instead: go to the "
+            "employer's careers page (its own domain, or its ATS such as Workday or SuccessFactors), use its job search with "
+            "the job title, and check that title, location and contract match. If found, apply there (an account on the "
+            "employer's own site is allowed) and give that URL in the review summary. If you cannot find the same position "
+            "after a short search (a few pages), output RESULT:FAILED:not_on_company_site.\n"
+        )
     duplicate_check = _build_duplicate_check(job)
     captcha_section = _build_captcha_section()
 

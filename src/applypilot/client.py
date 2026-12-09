@@ -291,7 +291,7 @@ def compute_priority(conn=None, cfg: dict | None = None) -> int:
     index = build_company_index(settings.get("companies") or [])
     locations = [str(x) for x in settings.get("locations") or []]
     rows = conn.execute(
-        "SELECT url, company, site, strategy, salary, location, fit_score FROM jobs "
+        "SELECT url, company, site, strategy, salary, location, fit_score, application_url FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()
@@ -302,20 +302,36 @@ def compute_priority(conn=None, cfg: dict | None = None) -> int:
         fit = r["fit_score"] if r["fit_score"] is not None else 0
         key = (rank * 1_000_000 + min(_location_index(r["location"], locations), 99) * 10_000
                + _salary_bucket(r["salary"], settings) * 100 + (10 - max(0, min(10, fit))))
+        if needs_board_account(r["url"], r["application_url"]):
+            key += BOARD_ONLY_PENALTY
         conn.execute("UPDATE jobs SET priority_rank = ? WHERE url = ?", (key, r["url"]))
     conn.commit()
     return len(rows)
 
 
+BOARD_ONLY_PENALTY = 10_000_000_000      # after every directly applicable posting
+_BOARDS = ("linkedin.com",)
+
+
+def needs_board_account(url: str | None, application_url: str | None) -> bool:
+    """A job-board posting with no direct link to the employer's site (e.g. LinkedIn Easy Apply)."""
+    on_board = any(b in (url or "").lower() for b in _BOARDS)
+    direct = (application_url or "").lower()
+    return on_board and (not direct.startswith("http") or any(b in direct for b in _BOARDS))
+
+
 def explain_priority(rank: int | None) -> str:
     if rank is None:
         return "-"
+    board = rank >= BOARD_ONLY_PENALTY
+    rank = rank % BOARD_ONLY_PENALTY
     company, rest = divmod(rank, 1_000_000)
     loc, rest = divmod(rest, 10_000)
     sal, fit = divmod(rest, 100)
     return (f"company rank {company if company < UNLISTED_RANK else 'unlisted'} · "
             f"location #{loc + 1 if loc < UNKNOWN_LOCATION else '?'} · "
-            f"salary {['in range', 'not posted', 'below'][sal] if sal < 3 else '?'} · fit {10 - fit}")
+            f"salary {['in range', 'not posted', 'below'][sal] if sal < 3 else '?'} · fit {10 - fit}"
+            + (" · LinkedIn only (last; agent looks for the company site)" if board else ""))
 
 
 # ── fixed resume ─────────────────────────────────────────────────────────────
