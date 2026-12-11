@@ -610,6 +610,14 @@ def scrape_detail_page(page, url: str) -> dict:
 
     tier2_apply = apply
 
+    # LinkedIn sends throttled guests to a sign-in wall (authwall / login / signup) instead of the
+    # posting: no LLM call on it, keep the job pending for a later run.
+    if "linkedin.com" in url and any(w in (page.url or "") for w in ("authwall", "/login", "/signup", "checkpoint")):
+        result["status"] = "retry"
+        result["error"] = "LinkedIn sign-in wall"
+        result["elapsed"] = time.time() - t0
+        return result
+
     # Tier 3: LLM
     llm_result = extract_with_llm(page, url)
     result["full_description"] = llm_result.get("full_description")
@@ -620,6 +628,9 @@ def scrape_detail_page(page, url: str) -> dict:
         result["status"] = "ok" if result.get("application_url") else "partial"
     elif result.get("application_url"):
         result["status"] = "partial"
+    elif "linkedin.com" in url:
+        result["status"] = "retry"            # a throttled LinkedIn page, not a missing posting
+        result["error"] = "no data extracted (LinkedIn, retried later)"
     else:
         result["status"] = "error"
         result["error"] = "no data extracted"
