@@ -482,6 +482,40 @@ JUNIOR_TITLES = [
 ]
 SENIOR_FLOOR_EUR = 70000
 
+# Agency side (乙方): advertising / media / PR / marketing agencies and consulting / IT-services firms.
+# With client.exclude_agencies (default on with the built-in company list) their postings are excluded
+# before scoring, and the scorer caps agency-side roles anywhere. Extend with client.agencies.
+AGENCIES = [
+    "Publicis", "Publicis Groupe", "Publicis Media", "Publicis Sapient", "Sapient", "Havas", "WPP", "Omnicom",
+    "Interpublic", "IPG Mediabrands", "Dentsu", "Ogilvy", "GroupM", "Mindshare", "Wavemaker", "EssenceMediacom",
+    "Saatchi", "Leo Burnett", "BBDO", "DDB", "TBWA", "McCann", "Edelman", "Weber Shandwick", "Brunswick",
+    "FleishmanHillard", "Hill & Knowlton", "Accenture", "Accenture Song", "Capgemini", "Capgemini Invent", "frog",
+    "Merkle", "Razorfish", "Digitas", "Starcom", "Zenith", "Spark Foundry", "MullenLowe", "FCB", "VML", "VMLY&R",
+    "Wunderman", "AKQA", "Isobar", "iProspect", "Jellyfish", "Croud", "Artefact", "fifty-five", "Converteo",
+    "Deloitte Digital", "Monks", "Media.Monks", "S4 Capital", "Stagwell", "Initiative Media", "Carat",
+    "OMD", "PHD Media", "Hearts & Science", "Assembly Global", "Teads", "Criteo",
+]
+_AGENCY_WORDS = ("advertising agency", "media agency", "marketing agency", "digital agency", "creative agency",
+                 "agence de communication", "agence digitale", "agence media", "agence de publicite", "pr agency")
+
+
+def is_agency(company: str | None, extra: list | None = None) -> bool:
+    """An agency-side employer (ad / media / PR / marketing agency, consulting or IT-services firm)."""
+    norm = normalize_company(company)
+    if not norm:
+        return False
+    padded = f" {norm} "
+    for name in [*AGENCIES, *(extra or [])]:
+        n = normalize_company(name)
+        if n and (norm == n or padded.startswith(f" {n} ")):
+            return True
+    return any(f" {normalize_company(w)} " in padded for w in _AGENCY_WORDS)
+
+
+def excludes_agencies(settings: dict) -> bool:
+    value = settings.get("exclude_agencies")
+    return bool(settings.get("company_preset")) if value is None else bool(value)
+
 
 def excluded_title(title: str | None, settings: dict) -> str | None:
     """The pattern a title matches when the client never wants such a role, else None."""
@@ -509,7 +543,8 @@ def excluded_title(title: str | None, settings: dict) -> str | None:
 def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     """Exclude postings that break the client's rules (before scoring). Returns counts."""
     settings = client_settings(cfg)
-    stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0, "excluded_country": 0, "excluded_title": 0}
+    stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0, "excluded_country": 0, "excluded_title": 0,
+             "excluded_agency": 0}
     if not settings:
         return stats
     conn = conn or get_connection()
@@ -532,6 +567,9 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
         if excluded_title(r["title"], settings):
             reason = f"role level or contract not wanted by the client ({r['title']})"
             stats["excluded_title"] += 1
+        elif excludes_agencies(settings) and is_agency(company, settings.get("agencies")):
+            reason = f"agency / consulting side, the client only wants in-house roles ({company})"
+            stats["excluded_agency"] += 1
         elif countries and country and country not in countries:
             reason = f"country {country} is not one of the client's countries ({', '.join(countries)})"
             stats["excluded_country"] += 1
@@ -553,8 +591,9 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     conn.commit()
     if any(v for k, v in stats.items() if k != "checked"):
         log.info("Client rules: %d checked, %d excluded (company), %d excluded (salary), %d excluded (country), "
-                 "%d excluded (internship / junior title)", stats["checked"], stats["excluded_company"],
-                 stats["excluded_salary"], stats["excluded_country"], stats["excluded_title"])
+                 "%d excluded (internship / junior title), %d excluded (agency side)", stats["checked"],
+                 stats["excluded_company"], stats["excluded_salary"], stats["excluded_country"],
+                 stats["excluded_title"], stats["excluded_agency"])
     return stats
 
 

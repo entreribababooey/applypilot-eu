@@ -396,6 +396,7 @@ def build_searches(queries: list[str], company_names: list[str], locations: list
             "salary_max": salary_max,
             "salary_hard_filter": True,
             **({"accept_recruiters": True, "recruiter_rank": 250} if accept_recruiters else {}),
+            **({"exclude_agencies": True} if company_preset else {}),   # in-house (client-side) roles only
             "fx": {"CHF": 1.08, "GBP": 1.20, "USD": 0.92, "ISK": 0.00735},   # EUR per unit; update now and then
         },
     }

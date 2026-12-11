@@ -269,6 +269,23 @@ def build_score_prompt(profile: dict | None = None) -> str:
     else:
         seniority_rule = f"Any role asking for {years_cap}+ years of experience: at most {caps['over_senior']}."
 
+    # In-house only (client mode with exclude_agencies, or scoring.in_house_only)
+    in_house = scoring.get("in_house_only")
+    if in_house is None:
+        try:
+            from applypilot.client import client_settings, excludes_agencies
+            cs = client_settings()
+            in_house = bool(cs) and excludes_agencies(cs)
+        except Exception:
+            in_house = False
+    if in_house:
+        seniority_rule += (
+            " IN-HOUSE ONLY: the candidate only wants in-house (client-side) roles. A role at an advertising, media, "
+            "PR, digital or marketing agency, a consultancy or an IT-services firm, or any role whose main job is "
+            "serving external clients' marketing (client service, account / business director for clients, agency new "
+            "business and pitches), or that requires an agency background: at most 2, and say so in the reasoning."
+        )
+
     # Level floor (client mode with a high salary floor, or scoring.level_floor_eur): roles well below
     # the candidate's level are capped, since the candidate would not take them.
     floor_eur = scoring.get("level_floor_eur")
@@ -352,6 +369,15 @@ def _client_floor():
         return None
 
 
+def _client_in_house():
+    try:
+        from applypilot.client import client_settings, excludes_agencies
+        cs = client_settings()
+        return bool(cs) and excludes_agencies(cs)
+    except Exception:
+        return None
+
+
 def _system_prompt(profile: dict | None = None) -> str:
     """Return the rendered scoring prompt, refreshing automatically when profile.json changes."""
     global _SYSTEM_PROMPT_CACHE
@@ -367,6 +393,7 @@ def _system_prompt(profile: dict | None = None) -> str:
             "availability": prof.get("availability"),
             "skills_boundary": prof.get("skills_boundary"),
             "client_floor": _client_floor(),
+            "client_in_house": _client_in_house(),
             "personal": {
                 "country": (prof.get("personal") or {}).get("country"),
                 "current_job_title": (prof.get("personal") or {}).get("current_job_title"),
