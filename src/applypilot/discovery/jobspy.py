@@ -98,8 +98,10 @@ def _location_ok(location: str | None, accept: list[str], reject: list[str], tex
 
 # -- DB storage (JobSpy DataFrame -> SQLite) ---------------------------------
 
-def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tuple[int, int]:
-    """Store JobSpy DataFrame results into the DB. Returns (new, existing)."""
+def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str,
+                         country: str | None = None) -> tuple[int, int]:
+    """Store JobSpy DataFrame results into the DB. Returns (new, existing).
+    `country`: the country the search ran in (client mode), kept when the location does not say."""
     now = datetime.now(timezone.utc).isoformat()
     new = 0
     existing = 0
@@ -152,10 +154,10 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str) -> tup
 
         try:
             conn.execute(
-                "INSERT INTO jobs (url, title, salary, description, location, site, company, strategy, discovered_at, "
-                "full_description, application_url, detail_scraped_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (url, title, salary, description, location_str, site_label, company, strategy, now,
+                "INSERT INTO jobs (url, title, salary, description, location, site, company, country, strategy, "
+                "discovered_at, full_description, application_url, detail_scraped_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (url, title, salary, description, location_str, site_label, company, country, strategy, now,
                  full_description, apply_url, detail_scraped_at),
             )
             new += 1
@@ -188,6 +190,7 @@ def _run_one_search(
 
     # Split sites: Glassdoor needs simplified location, others use original
     gd_location = glassdoor_map.get(s["location"], s["location"].split(",")[0])
+    sites = s.get("sites") or sites          # a location may limit its sites (Iceland: LinkedIn only)
     has_glassdoor = "glassdoor" in sites
     other_sites = [si for si in sites if si != "glassdoor"]
 
@@ -252,16 +255,18 @@ def _run_one_search(
         log.info("[%s] 0 results", label)
         return {"new": 0, "existing": 0, "errors": 0, "filtered": 0, "total": 0, "label": label}
 
-    # Filter by location before storing
+    # Filter by location before storing (a country-wide search keeps its results: the client
+    # rules check the country later, and Indeed's local sites often omit it: "Zürich, ZH")
     before = len(df)
-    df = df[df.apply(lambda row: _location_ok(
-        str(row.get("location", "")) if str(row.get("location", "")) != "nan" else None,
-        accept_locs, reject_locs, text=str(row.get("title", "") or ""),
-    ), axis=1)]
+    if not s.get("whole_country"):
+        df = df[df.apply(lambda row: _location_ok(
+            str(row.get("location", "")) if str(row.get("location", "")) != "nan" else None,
+            accept_locs, reject_locs, text=str(row.get("title", "") or ""),
+        ), axis=1)]
     filtered = before - len(df)
 
     conn = get_connection()
-    new, existing = store_jobspy_results(conn, df, s["query"])
+    new, existing = store_jobspy_results(conn, df, s["query"], country=s.get("country"))
 
     msg = f"[{label}] {before} results -> {new} new, {existing} dupes"
     if filtered:
@@ -417,6 +422,9 @@ def _full_crawl(
                 "remote": loc.get("remote", False),
                 "tier": q.get("tier", 0),
                 "country_indeed": loc.get("country_indeed"),
+                "sites": loc.get("sites"),
+                "whole_country": loc.get("whole_country", False),
+                "country": loc.get("country"),
             })
 
     proxy_config = parse_proxy(proxy) if proxy else None

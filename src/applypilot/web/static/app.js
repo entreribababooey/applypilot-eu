@@ -126,11 +126,12 @@ const ERR_LABEL = {
   expired: "Posting expired", not_eligible_work_auth: "Work rights", not_eligible_location: "Location",
   email_only_application: "Email-only", sso_required: "Single sign-on only", unsafe_verification: "Video / ID check",
   "missing info": "Missing info from you", no_result_line: "No result (agent stopped)",
-  requires_public_cv: "Public CV required", third_party_account_required: "Job-board account needed", not_on_company_site: "Not on company site",
+  requires_public_cv: "Public CV required", third_party_account_required: "Job-board account needed", not_on_company_site: "Not on company site", recruiter_account_required: "Agency account needed",
   contract_type_mismatch: "Contract type (freelance only)",
 };
 const FAIL_HELP = {
   requires_public_cv: "This site only accepts applications if your CV is made public / added to its CV database. The agent refused; apply by hand if you accept that.",
+  recruiter_account_required: "Client mode: the recruitment agency asks for a candidate account to apply. The agent did not create it; decide yourself, then apply by hand or skip.",
   not_on_company_site: "Client mode: the posting needs a job-board account (e.g. LinkedIn Easy Apply) and the agent could not find the same position on the employer's careers site. Apply by hand or skip.",
   third_party_account_required: "The posting redirected to a job board or CV database that needs a new account. The agent did not create it; decide yourself, then apply by hand or skip.",
   contract_type_mismatch: "On the application page the role turned out to be freelance / independent only, which is outside your accepted contract types.",
@@ -1119,6 +1120,11 @@ routes.clients = async (view) => {
     resume: h("input", { type: "file", accept: ".pdf,application/pdf" }),
     companies: h("input", { type: "file", accept: ".xlsx,.xls,.csv,.txt" }),
     locations: h("textarea", { rows: 3, placeholder: "Paris, France\nLyon\nGermany" }),
+    preset: h("select", {}, h("option", { value: "" }, "只用上传的名单 / Uploaded list only"),
+      h("option", { value: "global500_euronext100" }, "内置：世界500强 2026 + Euronext 100")),
+    priority: h("select", {}, h("option", { value: "company" }, "公司 > 地区 > 薪资 > 匹配度"),
+      h("option", { value: "country" }, "国家 > 公司 > 薪资 > 匹配度")),
+    recruiters: h("input", { type: "checkbox" }),
     smin: inp({ inputmode: "numeric", placeholder: "45000" }),
     smax: inp({ inputmode: "numeric", placeholder: "60000" }),
     email: inp({ type: "email" }), phone: inp(),
@@ -1136,19 +1142,22 @@ routes.clients = async (view) => {
     try {
       if (!f.name.value.trim()) throw new Error("Client name is required");
       if (!f.resume.files[0]) throw new Error("Choose the client's resume (PDF)");
-      if (!f.companies.files[0]) throw new Error("Choose the company list (Excel / CSV)");
+      if (!f.companies.files[0] && !f.preset.value) throw new Error("Choose the company list (Excel / CSV) or the built-in list");
       if (!f.locations.value.trim()) throw new Error("Give at least one city or country");
       submit.disabled = true; submit.textContent = "Reading the resume… (up to a minute)";
       const facts = {};
       for (const k of ["email", "phone", "salutation", "work_authorization", "require_sponsorship", "earliest_start_date", "relocation"]) facts[k] = f[k].value.trim();
       const res = await api("/api/clients", { method: "POST", body: {
         name: f.name.value.trim(), resume_b64: await fileToB64(f.resume.files[0]),
-        companies_b64: await fileToB64(f.companies.files[0]), companies_filename: f.companies.files[0].name,
+        companies_b64: f.companies.files[0] ? await fileToB64(f.companies.files[0]) : "",
+        companies_filename: f.companies.files[0] ? f.companies.files[0].name : "",
+        company_preset: f.preset.value, priority: f.priority.value, accept_recruiters: f.recruiters.checked,
         locations: f.locations.value, salary_min: f.smin.value.trim(), salary_max: f.smax.value.trim(), facts,
       } });
       mount(result, h("div", { class: "callout info" },
         h("b", {}, `Client "${res.name}" created`), h("br"),
-        `${res.companies} companies (${res.ranked} with a rank) · ${res.locations.join(" · ")}`, h("br"),
+        `${res.company_preset ? "Built-in list (Global 500 + Euronext 100)" + (res.companies ? ` + ${res.companies} uploaded` : "") : `${res.companies} companies (${res.ranked} with a rank)`} · ${res.locations.join(" · ")}`, h("br"),
+        `Priority: ${(res.priority || []).join(" > ")}${res.accept_recruiters ? " · recruitment agencies accepted" : ""}`, h("br"),
         "Search keywords drawn from the resume: ", res.queries.join(", "),
         res.missing_facts.length ? [h("br"), h("b", {}, "Still missing (forms will stop on these): "), res.missing_facts.join(", "),
           " — fill them in the client's console, Profile page."] : null));
@@ -1189,7 +1198,10 @@ routes.clients = async (view) => {
       h("div", { class: "intro" }, h("h3", {}, "New client"), h("p", {}, "Upload once. The AI reads the resume one time to draft the profile and the search keywords; the PDF itself is sent as is.")),
       h("div", { class: "fields" },
         field("Client name", f.name), field("Resume (PDF)", f.resume, "Sent unchanged with every application."),
-        field("Company list", f.companies, "Excel or CSV: a column with the company name and a column with its Fortune Global 500 rank (optional: aliases).", true),
+        field("Company list", f.companies, "Excel or CSV: a column with the company name and a column with its Fortune Global 500 rank (optional: aliases). Optional with the built-in list.", true),
+        field("公司范围 / Company scope", f.preset, "The built-in list ranks Global 500 companies by their 2026 rank, then Euronext 100 companies not in it."),
+        field("优先级 / Priority", f.priority, "Country-first: put countries in order in Locations (one per line)."),
+        field("接受猎头 / Accept recruitment agencies", f.recruiters, "Agency postings count as listed; the agent never creates an agency account."),
         field("Locations, in order of preference", f.locations, "One per line: city, country — or just a country.", true),
         field("Minimum salary (EUR gross / year)", f.smin, "Postings that state a lower maximum are skipped."), field("Maximum salary", f.smax),
         field("Email used for applications", f.email), field("Phone", f.phone), field("Salutation", f.salutation),

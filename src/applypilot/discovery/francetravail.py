@@ -186,6 +186,7 @@ def offer_to_job(offer: dict) -> dict | None:
         "salary": salary or None,
         "description": desc[:500] if desc else None,
         "location": location,
+        "country": "France",
         "full_description": full.strip(),
         "application_url": apply_url,
     }

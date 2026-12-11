@@ -26,8 +26,16 @@ Rules, applied before any LLM call so excluded postings cost nothing:
 Excluded postings get fit_score 1 and a reasoning that starts with "EXCLUDED (client rules)",
 so no later stage picks them up and the dashboard shows why.
 
-Priority (the order the apply queue follows): company rank (Fortune Global 500 rank from the
-client's list) > location (order of `locations`) > salary (in range, unknown, below) > fit score.
+Priority (the order the apply queue follows), by default: company rank (Fortune Global 500 rank
+from the client's list) > location (order of `locations`) > salary (in range, unknown, below) > fit.
+`priority: [country, company, salary, fit]` changes the order; `countries` is then the ordered
+country list (a posting in another country is excluded).
+
+Other options of the client block:
+  company_preset: global500_euronext100   # built-in list (data/companies_g500_euronext100.csv)
+  accept_recruiters: true                  # recruitment-agency postings count as listed
+  recruiter_rank: 250                      # their company rank in the priority
+  fx: {CHF: 1.08, GBP: 1.20}               # EUR per unit, for salaries posted in other currencies
 """
 
 from __future__ import annotations
@@ -134,9 +142,45 @@ def normalize_company(name: str | None) -> str:
     return " ".join(words)
 
 
-def build_company_index(companies: list) -> list[tuple[str, int, str]]:
-    """[(normalized alias, rank, canonical name)], longest alias first."""
-    index: list[tuple[str, int, str]] = []
+PRESETS = {"global500_euronext100": "companies_g500_euronext100.csv"}
+_PRESET_CACHE: dict[str, list[dict]] = {}
+
+
+def load_preset(name: str) -> list[dict]:
+    """Built-in company list: [{name, rank, aliases, match}]."""
+    if name not in PRESETS:
+        raise ValueError(f"unknown company preset {name!r} (known: {', '.join(PRESETS)})")
+    if name not in _PRESET_CACHE:
+        import csv
+        path = Path(__file__).parent / "data" / PRESETS[name]
+        with path.open(encoding="utf-8") as f:
+            _PRESET_CACHE[name] = [
+                {"name": r["name"], "rank": int(r["rank"]), "match": r.get("match") or "auto",
+                 "aliases": [a.strip() for a in (r.get("aliases") or "").split(";") if a.strip()]}
+                for r in csv.DictReader(f)]
+    return _PRESET_CACHE[name]
+
+
+def client_companies(settings: dict | None) -> list:
+    """The client's own companies, then the built-in preset (an explicit entry wins)."""
+    if not settings:
+        return []
+    own = list(settings.get("companies") or [])
+    preset = settings.get("company_preset")
+    if preset:
+        names = {normalize_company(c.get("name") if isinstance(c, dict) else c) for c in own}
+        own += [c for c in load_preset(preset) if normalize_company(c["name"]) not in names]
+    return own
+
+
+def build_company_index(companies: list) -> list[tuple[str, int, str, str]]:
+    """[(normalized alias, rank, canonical name, match mode)], longest alias first.
+
+    Match modes: "contains" (the default for a client's own list: the name anywhere in the
+    posting's company), "prefix" (the posting's company starts with it: built-in single-word
+    names, so "Roche" is not found in "La Roche-Posay"), "exact" (ordinary words such as
+    "Target" or "Orange": only that exact company name)."""
+    index: list[tuple[str, int, str, str]] = []
     for i, item in enumerate(companies or []):
         if isinstance(item, str):
             item = {"name": item}
@@ -147,43 +191,199 @@ def build_company_index(companies: list) -> list[tuple[str, int, str]]:
             rank = int(item.get("rank")) if item.get("rank") not in (None, "") else 500 + i
         except (TypeError, ValueError):
             rank = 500 + i
+        match = str(item.get("match") or "contains")
         for alias in [name, *(item.get("aliases") or [])]:
             norm = normalize_company(alias)
-            if norm:
-                index.append((norm, rank, name))
+            if not norm:
+                continue
+            mode = match
+            if mode == "auto":
+                mode = "prefix" if len(norm.split()) == 1 else "contains"
+            index.append((norm, rank, name, mode))
     index.sort(key=lambda t: -len(t[0]))
     return index
 
 
-def match_company(company: str | None, index: list[tuple[str, int, str]]) -> tuple[int, str] | None:
+def match_company(company: str | None, index: list) -> tuple[int, str] | None:
     """(rank, canonical name) when the posting's company is on the list."""
     norm = normalize_company(company)
     if not norm:
         return None
     padded = f" {norm} "
     compact = norm.replace(" ", "")
-    for alias, rank, name in index:
-        if norm == alias or f" {alias} " in padded or (len(norm) >= 4 and f" {norm} " in f" {alias} "):
-            return rank, name
+    words = norm.split()
+    prefixes = {"".join(words[:k]) for k in range(1, len(words) + 1)}
+    for entry in index:
+        alias, rank, name = entry[0], entry[1], entry[2]
+        mode = entry[3] if len(entry) > 3 else "contains"
         a_compact = alias.replace(" ", "")
-        words = norm.split()
-        prefixes = {"".join(words[:k]) for k in range(1, len(words) + 1)}
-        if compact == a_compact or a_compact in prefixes:
+        if norm == alias or compact == a_compact:
+            return rank, name
+        if mode == "exact":
+            continue
+        if mode == "prefix":
+            if padded.startswith(f" {alias} ") or a_compact in prefixes:
+                return rank, name
+            continue
+        if f" {alias} " in padded or (len(norm) >= 4 and f" {norm} " in f" {alias} "):
+            return rank, name
+        if a_compact in prefixes:
             return rank, name   # "LOREAL Paris" vs "L'Oréal", "Total Energies" vs "TotalEnergies"
+    return None
+
+
+# ── recruitment agencies ─────────────────────────────────────────────────────
+
+RECRUITERS = [
+    "Michael Page", "Page Executive", "Page Personnel", "PageGroup", "Page Group", "Hays", "Robert Walters",
+    "Walters People", "Robert Half", "Protiviti", "Korn Ferry", "Egon Zehnder", "Spencer Stuart",
+    "Heidrick & Struggles", "Russell Reynolds", "Odgers Berndtson", "Boyden", "Hudson", "Morgan McKinley",
+    "Harvey Nash", "Badenoch + Clark", "Badenoch & Clark", "Kienbaum", "Mercuri Urval", "Approach People",
+    "Selby Jennings", "Phaidon International", "Huxley", "Oliver James", "Sanderson", "Harnham", "Hydrogen Group",
+    "Fed Finance", "Fed Group", "Fed Legal", "Expectra", "Randstad Professionals", "Randstad Search",
+    "Adecco", "Spring Professional", "LHH", "Kelly Services", "Experis", "Manpower", "Hudson RPO",
+    "Grafton Recruitment", "Sigmar Recruitment", "Collins McNicholas", "Lincoln Recruitment", "Kforce",
+    "Stanton Chase", "Eric Salmon", "Eric Salmon & Partners", "Leaders Trust", "Vidal Associates",
+    "Nicholson International", "Bluehill", "Cooper Parry", "Hunters Group", "Talentis", "Lynx RH",
+    "Cabinet Hays", "Robert Walters France", "Antal", "Austin Fraser", "Frazer Jones", "Goodman Masson",
+    "Marks Sattin", "Venquis", "Barclay Simpson", "Vertex", "Glocomms", "Fintellect", "Nigel Wright",
+    "Jefferson Frank", "Nigel Frank", "Mason Frank", "Tenth Revolution Group", "Computer Futures",
+    "Progressive Recruitment", "Real Staffing", "SThree", "Proclinical", "Optimus Search", "Coburg Banks",
+]
+_RECRUITER_WORDS = ("recruitment", "recruiting", "recruiters", "executive search", "headhunt", "recrutement",
+                    "personalberatung", "staffing", "search partners", "talent acquisition partners",
+                    "selection", "personaldienstleistung", "chasseur de tetes", "chasseurs de tetes")
+
+
+def is_recruiter(company: str | None, extra: list | None = None) -> bool:
+    """A recruitment agency or executive-search firm (the real employer is usually not named)."""
+    norm = normalize_company(company)
+    if not norm:
+        return False
+    padded = f" {norm} "
+    for name in [*RECRUITERS, *(extra or [])]:
+        n = normalize_company(name)
+        if n and (norm == n or padded.startswith(f" {n} ")):
+            return True
+    return any(f" {normalize_company(w)} " in padded for w in _RECRUITER_WORDS)
+
+
+# ── countries ────────────────────────────────────────────────────────────────
+
+# Country display name (as in the client's `countries`) -> folded names, then cities
+_COUNTRY_NAMES = {
+    "Switzerland": ["switzerland", "suisse", "schweiz", "svizzera", "confederation suisse"],
+    "Ireland": ["ireland", "irlande", "eire", "republic of ireland"],
+    "Iceland": ["iceland", "islande", "island iceland"],
+    "Luxembourg": ["luxembourg", "luxemburg", "grand duchy of luxembourg"],
+    "Monaco": ["monaco", "principality of monaco", "principaute de monaco"],
+    "Belgium": ["belgium", "belgique", "belgie", "belgien"],
+    "United Kingdom": ["united kingdom", "royaume uni", "great britain", "england", "scotland", "wales",
+                       "northern ireland"],
+    "France": ["france"],
+    # Other countries are recognised too, so a posting there is known to be outside the client's list
+    "United States": ["united states", "usa", "united states of america", "etats unis"],
+    "Germany": ["germany", "deutschland", "allemagne"], "Netherlands": ["netherlands", "nederland", "pays bas"],
+    "Spain": ["spain", "espana", "espagne"], "Italy": ["italy", "italia", "italie"], "Austria": ["austria", "osterreich"],
+    "Portugal": ["portugal"], "Sweden": ["sweden", "sverige"], "Denmark": ["denmark", "danmark"],
+    "Norway": ["norway", "norge"], "Poland": ["poland", "polska"], "Canada": ["canada"], "India": ["india"],
+    "Singapore": ["singapore"], "United Arab Emirates": ["united arab emirates", "uae"],
+}
+_COUNTRY_CITIES = {
+    "Switzerland": ["zurich", "geneva", "geneve", "genf", "basel", "bale", "lausanne", "bern", "berne", "zug",
+                    "lugano", "lucerne", "luzern", "winterthur", "st gallen", "neuchatel", "nyon", "baar",
+                    "schaffhausen", "aarau", "vevey", "montreux", "rolle", "plan les ouates"],
+    "Ireland": ["dublin", "cork", "galway", "limerick", "waterford", "county dublin", "co dublin", "kildare",
+                "athlone", "sligo", "drogheda", "dundalk", "kilkenny"],
+    "Iceland": ["reykjavik", "kopavogur", "hafnarfjordur", "akureyri", "gardabaer"],
+    "Luxembourg": ["esch sur alzette", "kirchberg", "strassen", "bertrange", "leudelange", "munsbach",
+                   "contern", "betzdorf", "luxembourg city", "ville de luxembourg"],
+    "Monaco": ["monte carlo", "fontvieille", "la condamine"],
+    "Belgium": ["brussels", "bruxelles", "brussel", "antwerp", "anvers", "antwerpen", "ghent", "gand", "gent",
+                "liege", "leuven", "louvain", "namur", "charleroi", "mechelen", "wavre", "zaventem", "diegem",
+                "mons", "hasselt", "bruges", "brugge", "louvain la neuve", "brussels region", "flanders", "wallonia"],
+    "United Kingdom": ["london", "londres", "manchester", "birmingham", "edinburgh", "glasgow", "leeds",
+                       "bristol", "cambridge", "oxford", "reading", "belfast", "cardiff", "liverpool", "sheffield",
+                       "newcastle", "nottingham", "milton keynes", "slough", "guildford", "canary wharf",
+                       "city of london", "greater london", "aberdeen"],
+    "France": ["paris", "lyon", "marseille", "toulouse", "nantes", "strasbourg", "montpellier", "bordeaux",
+               "lille", "rennes", "grenoble", "la defense", "ile de france", "courbevoie", "puteaux", "nanterre",
+               "boulogne billancourt", "issy les moulineaux", "levallois perret", "neuilly sur seine",
+               "saint denis", "sophia antipolis", "aix en provence"],
+}
+# A two-letter code counts only as the last part of the location ("Zürich, ZH", "Dublin, IE")
+_COUNTRY_CODES = {"us": "United States", "de": "Germany", "nl": "Netherlands", "es": "Spain", "it": "Italy",
+                  "ch": "Switzerland", "ie": "Ireland", "is": "Iceland", "lu": "Luxembourg", "mc": "Monaco",
+                  "be": "Belgium", "uk": "United Kingdom", "gb": "United Kingdom", "fr": "France",
+                  "zh": "Switzerland", "ge": "Switzerland", "vd": "Switzerland", "bs": "Switzerland",
+                  "bl": "Switzerland", "zg": "Switzerland", "ti": "Switzerland", "sg": "Switzerland",
+                  "ag": "Switzerland", "ne": "Switzerland", "sz": "Switzerland", "vs": "Switzerland"}
+
+
+_UNAMBIGUOUS_CODES = {"us", "de", "nl", "es", "it", "uk", "gb", "ie", "is", "mc", "ch"}
+
+
+def _fold(text: str) -> str:
+    text = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().lower()
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
+
+
+def detect_country(location: str | None) -> str | None:
+    """Country of a posting from its location text ("Zürich, ZH" -> Switzerland); None if unknown
+    or not one of the countries above. Country names win over cities, cities over codes."""
+    if not location:
+        return None
+    parts = [_fold(x) for x in re.split(r"[,/|()]+", str(location)) if _fold(x)]
+    if not parts:
+        return None
+    folded = f" {' '.join(parts)} "
+    for part in reversed(parts):
+        for country, names in _COUNTRY_NAMES.items():
+            if part in names:
+                return country
+    for country, names in _COUNTRY_NAMES.items():
+        if any(len(n) > 4 and f" {n} " in folded for n in names):
+            return country
+    if len(parts) > 1 and parts[-1] in _UNAMBIGUOUS_CODES:
+        return _COUNTRY_CODES[parts[-1]]         # "Paris, Texas, US"
+    for country, cities in _COUNTRY_CITIES.items():
+        if any(f" {c} " in folded for c in cities):
+            return country
+    last = parts[-1].split()[-1] if parts[-1].split() else ""
+    if len(parts) > 1 or len(parts[-1]) == 2:
+        return _COUNTRY_CODES.get(last if len(parts) > 1 else parts[-1])
     return None
 
 
 # ── salary ───────────────────────────────────────────────────────────────────
 
-_NUM = re.compile(r"(\d{1,3}(?:[   .,]\d{3})+|\d+(?:[.,]\d+)?)\s*(k|K)?")
+_NUM = re.compile(r"(\d{1,3}(?:[\u00a0\u202f .,]\d{3})+|\d+(?:[.,]\d+)?)\s*(k|K)?")
+
+# EUR per unit (Banque de France, 7 Dec 2026; override with client.fx)
+FX_TO_EUR = {"EUR": 1.0, "CHF": 1.08, "GBP": 1.20, "USD": 0.92, "ISK": 0.00735}
 
 
-def parse_salary(text: str | None) -> tuple[float, float] | None:
-    """(low, high) in yearly gross units from a free-text salary; None when unknown."""
+def salary_currency(text: str | None) -> str:
+    t = str(text or "")
+    if re.search(r"CHF|SFr|\bFr\.", t):
+        return "CHF"
+    if "£" in t or re.search(r"(?<![A-Za-z])GBP(?![A-Za-z])", t):
+        return "GBP"
+    if re.search(r"(?<![A-Za-z])ISK(?![A-Za-z])|\bkr\b|króna|krónur", t):
+        return "ISK"
+    if re.search(r"US\$|(?<![A-Za-z])USD(?![A-Za-z])", t) or ("$" in t and "€" not in t):
+        return "USD"
+    return "EUR"
+
+
+def parse_salary(text: str | None, fx: dict | None = None) -> tuple[float, float] | None:
+    """(low, high) yearly gross in EUR from a free-text salary; None when unknown.
+    Amounts in CHF, GBP, USD or ISK are converted with FX_TO_EUR (or `fx`)."""
     if not text:
         return None
     t = str(text)
     low = t.lower()
+    rate = {**FX_TO_EUR, **{k.upper(): float(v) for k, v in (fx or {}).items()}}.get(salary_currency(t), 1.0)
     values: list[float] = []
     used_k = False
     for raw, k in _NUM.findall(t):
@@ -212,13 +412,13 @@ def parse_salary(text: str | None) -> tuple[float, float] | None:
         factor = 12
     elif re.search(r"day|jour|daily", low):
         factor = 218
-    elif hi < 1000:                      # "45-55" with no unit: thousands per year
+    elif hi < 1000 and rate > 0.1:       # "45-55" with no unit: thousands per year
         factor = 1000
-    elif hi < 10000 and not re.search(r"year|an\b|annuel|annual|/yr", low):
+    elif hi < 10000 and rate > 0.1 and not re.search(r"year|an\b|annuel|annual|/yr", low):
         factor = 12                      # "2 500 €" alone is a monthly wage in France
     else:
         factor = 1
-    return lo * factor, hi * factor
+    return lo * factor * rate, hi * factor * rate
 
 
 # ── filters and priority ─────────────────────────────────────────────────────
@@ -233,27 +433,56 @@ def _location_index(location: str | None, locations: list[str]) -> int:
 
 
 def _salary_bucket(salary: str | None, settings: dict) -> int:
-    parsed = parse_salary(salary)
+    parsed = parse_salary(salary, settings.get("fx"))
     floor = settings.get("salary_min")
     if parsed is None or not floor:
         return 1
     return 0 if parsed[1] >= float(floor) else 2
 
 
+def client_countries(settings: dict) -> list[str]:
+    """Ordered country list of the client (display names as detect_country returns them)."""
+    out = []
+    for c in settings.get("countries") or []:
+        name = detect_country(str(c)) or str(c).strip()
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def job_country(row) -> str | None:
+    """The posting's country: from its location text, else the country it was searched in."""
+    keys = row.keys() if hasattr(row, "keys") else []
+    found = detect_country(row["location"] if "location" in keys else None)
+    return found or (row["country"] if "country" in keys else None) or None
+
+
+def _company_rank(row, index, settings) -> tuple[int, str]:
+    """(rank, label): the list rank, the recruiter rank for an agency posting, else unlisted."""
+    company = row["company"] or (row["site"] if row["strategy"] == "workday_api" else None)
+    m = match_company(company, index)
+    if m:
+        return min(m[0], UNLISTED_RANK), m[1]
+    if settings.get("accept_recruiters") and is_recruiter(company, settings.get("recruiters")):
+        return min(int(settings.get("recruiter_rank", 250)), UNLISTED_RANK), "recruiter"
+    return UNLISTED_RANK, ""
+
+
 def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     """Exclude postings that break the client's rules (before scoring). Returns counts."""
     settings = client_settings(cfg)
-    stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0}
+    stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0, "excluded_country": 0}
     if not settings:
         return stats
     conn = conn or get_connection()
-    index = build_company_index(settings.get("companies") or [])
+    index = build_company_index(client_companies(settings))
     companies_only = settings.get("companies_only", True) and bool(index)
+    countries = client_countries(settings)
     floor = settings.get("salary_min")
     hard = bool(settings.get("salary_hard_filter", True)) and bool(floor)
     now = datetime.now(timezone.utc).isoformat()
     rows = conn.execute(
-        "SELECT url, company, site, strategy, salary FROM jobs "
+        "SELECT url, company, site, strategy, salary, location, country FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()
@@ -261,13 +490,18 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
         stats["checked"] += 1
         company = r["company"] or (r["site"] if r["strategy"] == "workday_api" else None)
         reason = None
-        if companies_only and match_company(company, index) is None:
+        country = job_country(r)
+        if countries and country and country not in countries:
+            reason = f"country {country} is not one of the client's countries ({', '.join(countries)})"
+            stats["excluded_country"] += 1
+        elif companies_only and _company_rank(r, index, settings)[0] >= UNLISTED_RANK:
             reason = f"company not on the client's list ({company or 'unknown company'})"
             stats["excluded_company"] += 1
         elif hard:
-            parsed = parse_salary(r["salary"])
+            parsed = parse_salary(r["salary"], settings.get("fx"))
             if parsed and parsed[1] < float(floor):
-                reason = f"posted salary {r['salary']} is below the client's minimum {int(float(floor))}"
+                reason = (f"posted salary {r['salary']} (about {int(parsed[1]):,} EUR) is below the client's "
+                          f"minimum {int(float(floor)):,} EUR")
                 stats["excluded_salary"] += 1
         if reason:
             conn.execute(
@@ -276,10 +510,23 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
                 (f"{EXCLUDED_PREFIX}: {reason}", now, r["url"]),
             )
     conn.commit()
-    if stats["excluded_company"] or stats["excluded_salary"]:
-        log.info("Client rules: %d checked, %d excluded (company), %d excluded (salary)",
-                 stats["checked"], stats["excluded_company"], stats["excluded_salary"])
+    if stats["excluded_company"] or stats["excluded_salary"] or stats["excluded_country"]:
+        log.info("Client rules: %d checked, %d excluded (company), %d excluded (salary), %d excluded (country)",
+                 stats["checked"], stats["excluded_company"], stats["excluded_salary"], stats["excluded_country"])
     return stats
+
+
+# Priority components: their value range (the key is a mixed-radix number in the configured order)
+_WIDTH = {"company": 1000, "location": 100, "country": 100, "salary": 100, "fit": 100}
+DEFAULT_PRIORITY = ["company", "location", "salary", "fit"]
+
+
+def priority_order(settings: dict) -> list[str]:
+    order = [str(x).strip().lower() for x in settings.get("priority") or DEFAULT_PRIORITY]
+    order = [x for x in dict.fromkeys(order) if x in _WIDTH]
+    if "fit" not in order:
+        order.append("fit")
+    return order
 
 
 def compute_priority(conn=None, cfg: dict | None = None) -> int:
@@ -288,20 +535,28 @@ def compute_priority(conn=None, cfg: dict | None = None) -> int:
     if not settings:
         return 0
     conn = conn or get_connection()
-    index = build_company_index(settings.get("companies") or [])
+    index = build_company_index(client_companies(settings))
     locations = [str(x) for x in settings.get("locations") or []]
+    countries = client_countries(settings)
+    order = priority_order(settings)
     rows = conn.execute(
-        "SELECT url, company, site, strategy, salary, location, fit_score, application_url FROM jobs "
+        "SELECT url, company, site, strategy, salary, location, country, fit_score, application_url FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()
     for r in rows:
-        company = r["company"] or (r["site"] if r["strategy"] == "workday_api" else None)
-        m = match_company(company, index)
-        rank = min(m[0], UNLISTED_RANK) if m else UNLISTED_RANK
         fit = r["fit_score"] if r["fit_score"] is not None else 0
-        key = (rank * 1_000_000 + min(_location_index(r["location"], locations), 99) * 10_000
-               + _salary_bucket(r["salary"], settings) * 100 + (10 - max(0, min(10, fit))))
+        country = job_country(r)
+        values = {
+            "company": _company_rank(r, index, settings)[0],
+            "location": min(_location_index(r["location"], locations), UNKNOWN_LOCATION),
+            "country": countries.index(country) if country in countries else UNKNOWN_LOCATION,
+            "salary": _salary_bucket(r["salary"], settings),
+            "fit": 10 - max(0, min(10, fit)),
+        }
+        key = 0
+        for part in order:
+            key = key * _WIDTH[part] + values[part]
         if needs_board_account(r["url"], r["application_url"]):
             key += BOARD_ONLY_PENALTY
         conn.execute("UPDATE jobs SET priority_rank = ? WHERE url = ?", (key, r["url"]))
@@ -320,17 +575,29 @@ def needs_board_account(url: str | None, application_url: str | None) -> bool:
     return on_board and (not direct.startswith("http") or any(b in direct for b in _BOARDS))
 
 
-def explain_priority(rank: int | None) -> str:
+def explain_priority(rank: int | None, cfg: dict | None = None) -> str:
+    """Readable form of a priority_rank, in the client's priority order."""
     if rank is None:
         return "-"
+    try:
+        settings = client_settings(cfg) or {}
+    except Exception:
+        settings = {}
+    order = priority_order(settings)
     board = rank >= BOARD_ONLY_PENALTY
-    rank = rank % BOARD_ONLY_PENALTY
-    company, rest = divmod(rank, 1_000_000)
-    loc, rest = divmod(rest, 10_000)
-    sal, fit = divmod(rest, 100)
-    return (f"company rank {company if company < UNLISTED_RANK else 'unlisted'} · "
-            f"location #{loc + 1 if loc < UNKNOWN_LOCATION else '?'} · "
-            f"salary {['in range', 'not posted', 'below'][sal] if sal < 3 else '?'} · fit {10 - fit}"
+    rest = rank % BOARD_ONLY_PENALTY
+    values = {}
+    for part in reversed(order):
+        rest, values[part] = divmod(rest, _WIDTH[part])
+    countries = client_countries(settings)
+    text = {
+        "company": lambda v: f"company rank {v if v < UNLISTED_RANK else 'unlisted'}",
+        "location": lambda v: f"location #{v + 1 if v < UNKNOWN_LOCATION else '?'}",
+        "country": lambda v: f"country {countries[v] if v < len(countries) else '?'}",
+        "salary": lambda v: f"salary {['in range', 'not posted', 'below'][v] if v < 3 else '?'}",
+        "fit": lambda v: f"fit {10 - v}",
+    }
+    return (" · ".join(text[p](values[p]) for p in order)
             + (" · LinkedIn only (last; agent looks for the company site)" if board else ""))
 
 

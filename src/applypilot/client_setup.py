@@ -49,7 +49,14 @@ COUNTRIES = {
     "autriche": ("austria", "Austria"), "portugal": ("portugal", "Portugal"), "sweden": ("sweden", "Sweden"),
     "suede": ("sweden", "Sweden"), "denmark": ("denmark", "Denmark"), "danemark": ("denmark", "Denmark"),
     "poland": ("poland", "Poland"), "pologne": ("poland", "Poland"),
+    # No Indeed site: searched on LinkedIn only (LINKEDIN_ONLY)
+    "iceland": ("iceland", "Iceland"), "islande": ("iceland", "Iceland"),
+    "monaco": ("monaco", "Monaco"), "royaume-uni": ("uk", "United Kingdom"), "great britain": ("uk", "United Kingdom"),
+    "grande bretagne": ("uk", "United Kingdom"), "schweiz": ("switzerland", "Switzerland"),
 }
+LINKEDIN_ONLY = {"iceland", "monaco"}
+PRIORITY_PRESETS = {"company": ["company", "location", "salary", "fit"],
+                    "country": ["country", "company", "salary", "fit"]}
 PARIS_AREA = ["Paris", "Île-de-France", "Ile-de-France", "La Défense", "La Defense", "Hauts-de-Seine", "Puteaux",
               "Courbevoie", "Nanterre", "Boulogne-Billancourt", "Issy-les-Moulineaux", "Levallois-Perret",
               "Neuilly-sur-Seine", "Saint-Denis", "Montrouge"]
@@ -328,7 +335,13 @@ def missing_facts(profile: dict) -> list[str]:
 
 
 def build_searches(queries: list[str], company_names: list[str], locations: list[dict], companies: list[dict],
-                   salary_min: int | None, salary_max: int | None) -> dict:
+                   salary_min: int | None, salary_max: int | None, company_preset: str | None = None,
+                   priority: list[str] | None = None, accept_recruiters: bool = False) -> dict:
+    """searches.yaml for a client. With a built-in company list or a country-first priority,
+    discovery searches the resume keywords country by country (hundreds of company names would be
+    thousands of searches) and the client rules keep only listed companies."""
+    priority = list(priority or PRIORITY_PRESETS["company"])
+    by_country = bool(company_preset) or "country" in priority
     accept: list[str] = []
     for loc in locations:
         for token in [loc["city"], loc["country"]]:
@@ -339,11 +352,18 @@ def build_searches(queries: list[str], company_names: list[str], locations: list
             accept += [a for a in PARIS_AREA if a not in accept]
     accept += [a for a in ("Remote", "Télétravail") if a not in accept]
     french = any(loc["country_indeed"] == "france" for loc in locations)
-    jobspy_locations = [{"location": loc["location"], "remote": False,
-                         "label": slugify(loc["location"]), "country_indeed": loc["country_indeed"]}
-                        for loc in locations]
+    jobspy_locations = []
+    for loc in locations:
+        item = {"location": loc["location"], "remote": False, "label": slugify(loc["location"]),
+                "country_indeed": loc["country_indeed"], "country": loc["country"]}
+        if not loc["city"]:
+            item["whole_country"] = True          # keep every result; the country rule checks it later
+        if loc["country_indeed"] in LINKEDIN_ONLY:
+            item["sites"] = ["linkedin"]          # Indeed has no site there
+            item["country_indeed"] = "france"     # unused by LinkedIn; JobSpy wants a known value
+        jobspy_locations.append(item)
     return {
-        "defaults": {"country_indeed": locations[0]["country_indeed"], "results_per_site": 20, "hours_old": 168},
+        "defaults": {"country_indeed": jobspy_locations[0]["country_indeed"], "results_per_site": 20, "hours_old": 168},
         "sites": ["indeed", "linkedin"],
         # Company-only client: discovery searches each listed company by name (client.search_by);
         # these keyword queries are kept for reference and used only if search_by is "keywords".
@@ -361,12 +381,18 @@ def build_searches(queries: list[str], company_names: list[str], locations: list
         "workday_location_filter": True,
         "client": {
             "companies": companies,
+            **({"company_preset": company_preset} if company_preset else {}),
             "companies_only": True,
-            "search_by": "company",          # "company" = search each listed company; "keywords" = search the queries
+            # "company" = search each listed company by name; "keywords" = search the queries
+            "search_by": "keywords" if by_country else "company",
+            "priority": priority,
             "locations": [loc["city"] or loc["country"] for loc in locations],
+            **({"countries": list(dict.fromkeys(loc["country"] for loc in locations))} if by_country else {}),
             "salary_min": salary_min,
             "salary_max": salary_max,
             "salary_hard_filter": True,
+            **({"accept_recruiters": True, "recruiter_rank": 250} if accept_recruiters else {}),
+            "fx": {"CHF": 1.08, "GBP": 1.20, "USD": 0.92, "ISK": 0.00735},   # EUR per unit; update now and then
         },
     }
 
@@ -384,10 +410,12 @@ def _copy_operator_keys(operator_env: Path, dest: Path) -> list[str]:
     return copied
 
 
-def create_client(name: str, resume_pdf: bytes, companies_file: bytes, companies_filename: str,
+def create_client(name: str, resume_pdf: bytes, companies_file: bytes | None, companies_filename: str,
                   locations: str | list, salary_min: int | None = None, salary_max: int | None = None,
                   facts: dict | None = None, languages: list[str] | None = None, root: Path | None = None,
-                  operator_env: Path | None = None, llm=None, overwrite: bool = False) -> dict:
+                  operator_env: Path | None = None, llm=None, overwrite: bool = False,
+                  company_preset: str | None = None, priority: str | list | None = None,
+                  accept_recruiters: bool = False) -> dict:
     """Create ~/ApplyPilot-clients/<slug>/ ready for `applypilot run discover`. Returns a summary."""
     from applypilot import config as _config
     root = Path(root or CLIENTS_ROOT)
@@ -399,7 +427,17 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes, companies
         raise ClientSetupError("the maximum salary is below the minimum")
 
     resume_text = extract_resume_text(resume_pdf)                 # validate inputs before any LLM call
-    companies = parse_company_list(companies_file, companies_filename)
+    if company_preset:
+        from applypilot.client import PRESETS
+        if company_preset not in PRESETS:
+            raise ClientSetupError(f"unknown company list {company_preset!r}")
+    if not companies_file and not company_preset:
+        raise ClientSetupError("give a company list file or choose the built-in list")
+    companies = parse_company_list(companies_file, companies_filename) if companies_file else []
+    if isinstance(priority, str):
+        if priority not in PRIORITY_PRESETS:
+            raise ClientSetupError(f"unknown priority {priority!r}")
+        priority = PRIORITY_PRESETS[priority]
     locs = parse_locations(locations, (facts or {}).get("country") or "France")
     draft = draft_from_resume(resume_text, llm=llm)
     langs = languages or (["fr", "en"] if any(l["country_indeed"] == "france" for l in locs) else ["en"])
@@ -413,7 +451,8 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes, companies
         if q.lower() not in {r.lower() for r in roles}:
             roles.append(q)
     profile["scoring"]["target_roles"] = roles
-    searches = build_searches(queries, [c["name"] for c in companies], locs, companies, salary_min, salary_max)
+    searches = build_searches(queries, [c["name"] for c in companies], locs, companies, salary_min, salary_max,
+                              company_preset=company_preset, priority=priority, accept_recruiters=accept_recruiters)
 
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "resume_fixed.pdf").write_bytes(resume_pdf)
@@ -432,6 +471,8 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes, companies
         "slug": slug, "name": name, "folder": str(folder),
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "companies": len(companies), "ranked": sum(1 for c in companies if "rank" in c),
+        "company_preset": company_preset, "priority": searches["client"]["priority"],
+        "accept_recruiters": bool(accept_recruiters),
         "locations": [l["location"] for l in locs], "queries": queries,
         "salary": [salary_min, salary_max], "missing_facts": missing_facts(profile), "keys_copied": copied,
     }

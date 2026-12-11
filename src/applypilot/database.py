@@ -154,6 +154,7 @@ _ALL_COLUMNS: dict[str, str] = {
     "location": "TEXT",
     "site": "TEXT",
     "company": "TEXT",
+    "country": "TEXT",          # country the posting was searched in (client mode)
     "strategy": "TEXT",
     "discovered_at": "TEXT",
     # Enrichment
@@ -360,10 +361,10 @@ def store_jobs(conn: sqlite3.Connection, jobs: list[dict],
             continue
         try:
             conn.execute(
-                "INSERT INTO jobs (url, title, salary, description, location, site, company, strategy, discovered_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO jobs (url, title, salary, description, location, site, company, country, strategy, discovered_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (url, job.get("title"), job.get("salary"), job.get("description"),
-                 job.get("location"), site, (job.get("company") or None), strategy, now),
+                 job.get("location"), site, (job.get("company") or None), (job.get("country") or None), strategy, now),
             )
             new += 1
         except sqlite3.IntegrityError:

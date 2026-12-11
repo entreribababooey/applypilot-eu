@@ -788,7 +788,11 @@ def _client_env(folder: Path) -> dict:
 def client_new(
     name: str = typer.Argument(..., help="Client name, e.g. 'Jean Dupont'."),
     resume: str = typer.Option(..., "--resume", "-r", help="The client's resume (PDF). Used as is, never edited."),
-    companies: str = typer.Option(..., "--companies", "-c", help="Company list: .xlsx/.csv/.txt with a name column and a rank column."),
+    companies: str = typer.Option("", "--companies", "-c", help="Company list: .xlsx/.csv/.txt with a name column and a rank column."),
+    preset: str = typer.Option("", "--preset", help="Built-in company list: global500_euronext100."),
+    priority: str = typer.Option("company", "--priority", help="company (company > location > salary) or "
+                                 "country (country > company > salary; give countries in order in --locations)."),
+    recruiters: bool = typer.Option(False, "--recruiters", help="Accept recruitment-agency postings."),
     locations: str = typer.Option(..., "--locations", "-l", help="Ordered, ';'-separated, e.g. 'Paris, France; Lyon; Germany'."),
     salary: str = typer.Option("", "--salary", "-s", help="EUR gross per year: '45000-60000' or '45000'."),
     fact: list[str] = typer.Option([], "--fact", "-f", help="Profile fact key=value (repeat): email, phone, salutation, "
@@ -813,13 +817,18 @@ def client_new(
         k, v = item.split("=", 1)
         facts[k.strip()] = v.strip()
     try:
-        res = create_client(name, Path(resume).expanduser().read_bytes(), Path(companies).expanduser().read_bytes(),
-                            Path(companies).name, locations, smin, smax, facts, overwrite=overwrite)
+        res = create_client(name, Path(resume).expanduser().read_bytes(),
+                            Path(companies).expanduser().read_bytes() if companies else None,
+                            Path(companies).name if companies else "", locations, smin, smax, facts,
+                            overwrite=overwrite, company_preset=preset or None, priority=priority,
+                            accept_recruiters=recruiters)
     except (ClientSetupError, OSError) as exc:
         console.print(f"[red]Client not created:[/red] {exc}")
         raise typer.Exit(code=1)
     console.print(f"[green]Client created:[/green] {res['folder']}")
-    console.print(f"  Companies: {res['companies']} ({res['ranked']} with a rank) · Locations: {', '.join(res['locations'])}")
+    console.print(f"  Companies: {res['companies']} ({res['ranked']} with a rank)"
+                  + (f" + built-in {res['company_preset']}" if res.get("company_preset") else "")
+                  + f" · Locations: {', '.join(res['locations'])} · Priority: {' > '.join(res['priority'])}")
     console.print(f"  Search keywords: {', '.join(res['queries'])}")
     if res["missing_facts"]:
         console.print(f"[yellow]  Still missing (forms will stop on these): {', '.join(res['missing_facts'])}[/yellow]")

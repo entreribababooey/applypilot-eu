@@ -608,6 +608,9 @@ def build_prompt(job: dict, tailored_resume: str,
             "the job title, and check that title, location and contract match. If found, apply there (an account on the "
             "employer's own site is allowed) and give that URL in the review summary. If you cannot find the same position "
             "after a short search (a few pages), output RESULT:FAILED:not_on_company_site.\n"
+            "9. Recruitment agencies (Michael Page, Hays, Robert Walters, executive-search firms...): applying through "
+            "the agency's own form is fine, but NEVER create an account or candidate profile on an agency's site. If "
+            "the agency requires one to apply, stop: output RESULT:FAILED:recruiter_account_required.\n"
         )
     duplicate_check = _build_duplicate_check(job)
     captcha_section = _build_captcha_section()

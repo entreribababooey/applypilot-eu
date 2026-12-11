@@ -1708,10 +1708,14 @@ def clients_create(data: dict = Body(...)):
 
     facts = {k: str(v).strip() for k, v in (data.get("facts") or {}).items() if str(v or "").strip()}
     try:
+        preset = str(data.get("company_preset") or "").strip() or None
+        companies = _b64(data, "companies_b64") if (data.get("companies_b64") or not preset) else None
         res = create_client(
-            str(data.get("name") or ""), _b64(data, "resume_b64"), _b64(data, "companies_b64"),
+            str(data.get("name") or ""), _b64(data, "resume_b64"), companies,
             str(data.get("companies_filename") or "companies.csv"), str(data.get("locations") or ""),
             num("salary_min"), num("salary_max"), facts, overwrite=bool(data.get("overwrite")),
+            company_preset=preset, priority=str(data.get("priority") or "company"),
+            accept_recruiters=bool(data.get("accept_recruiters")),
         )
     except ClientSetupError as e:
         raise HTTPException(400, str(e))
