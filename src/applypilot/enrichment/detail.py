@@ -38,6 +38,19 @@ SKIP_DETAIL_SITES = {"glassdoor", "google", "Workopolis"}
 _PROXY_CONFIG: dict | None = None
 
 
+
+# Client mode: postings the client rules already exclude (company, country, title...) are not scraped.
+_NOT_EXCLUDED = " AND (score_reasoning IS NULL OR score_reasoning NOT LIKE 'EXCLUDED (client rules)%')"
+
+
+def _client_prefilter(conn) -> None:
+    try:
+        from applypilot.client import apply_client_filters, client_settings
+        if client_settings():
+            apply_client_filters(conn)
+    except Exception as e:  # never block enrichment on the client rules
+        log.warning("Client rules before enrichment failed: %s", e)
+
 def set_proxy(proxy_str: str | None):
     """Set proxy config from an external caller."""
     global _PROXY_CONFIG
@@ -725,7 +738,8 @@ def _run_detail_scraper(
 
     Returns aggregate stats dict.
     """
-    skip_filter = " AND ".join(f"site != '{s}'" for s in SKIP_DETAIL_SITES)
+    _client_prefilter(conn)
+    skip_filter = " AND ".join(f"site != '{s}'" for s in SKIP_DETAIL_SITES) + _NOT_EXCLUDED
     where = f"WHERE detail_scraped_at IS NULL AND {skip_filter}"
     rows = conn.execute(
         f"SELECT url, title, site FROM jobs {where} ORDER BY site"
@@ -837,7 +851,7 @@ def stream_detail(
 
     try:
         while True:
-            skip_filter = " AND ".join(f"site != '{s}'" for s in SKIP_DETAIL_SITES)
+            skip_filter = " AND ".join(f"site != '{s}'" for s in SKIP_DETAIL_SITES) + _NOT_EXCLUDED
             rows = conn.execute(
                 "SELECT url, title, site FROM jobs "
                 f"WHERE detail_scraped_at IS NULL AND {skip_filter} "

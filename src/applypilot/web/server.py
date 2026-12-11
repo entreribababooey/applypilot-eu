@@ -1727,7 +1727,7 @@ def clients_start(slug: str, data: dict = Body(default={})):
     folder = _client_dir(slug)
     if _client_status(slug)["running"]:
         raise HTTPException(409, "a search is already running for this client")
-    stages = [s for s in (data.get("stages") or ["discover", "score", "tailor"])
+    stages = [s for s in (data.get("stages") or ["discover", "enrich", "score", "tailor"])
               if s in ("discover", "enrich", "score", "tailor")]
     log_dir = folder / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
