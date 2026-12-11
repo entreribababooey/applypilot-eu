@@ -55,6 +55,7 @@ COUNTRIES = {
     "grande bretagne": ("uk", "United Kingdom"), "schweiz": ("switzerland", "Switzerland"),
 }
 LINKEDIN_ONLY = {"iceland", "monaco"}
+FRENCH_SPEAKING = {"France", "Belgium", "Switzerland", "Luxembourg", "Monaco"}
 PRIORITY_PRESETS = {"company": ["company", "location", "salary", "fit"],
                     "country": ["country", "company", "salary", "fit"]}
 PARIS_AREA = ["Paris", "Île-de-France", "Ile-de-France", "La Défense", "La Defense", "Hauts-de-Seine", "Puteaux",
@@ -204,8 +205,6 @@ DRAFT_PROMPT = """Read this resume and return ONLY a JSON object (no markdown) w
   "keywords": {"en": ["8-12 short job-board search queries in English, 1-4 words, most relevant first"],
                "fr": ["8-12 short job-board search queries in French, same meaning"]}
 }
-
-RESUME:
 """
 
 
@@ -219,12 +218,17 @@ def _json_from_text(text: str) -> dict:
         raise ClientSetupError(f"the model returned invalid JSON for the resume draft ({e})") from e
 
 
-def draft_from_resume(resume_text: str, llm=None) -> dict:
+def draft_from_resume(resume_text: str, llm=None, salary_min: int | None = None) -> dict:
+    hint = ""
+    if salary_min and salary_min >= 70000:
+        hint = (f"\nTARGET LEVEL: the candidate looks for roles paid at least {salary_min:,} EUR gross a year. "
+                "target_roles and keywords must be job titles at that level (Director, Head of, VP, Lead...), "
+                "never specialist, coordinator, assistant or junior titles, and no tool names alone.\n")
     try:
         if llm is None:
             from applypilot.llm import get_client
             llm = get_client()
-        raw = llm.chat([{"role": "user", "content": DRAFT_PROMPT + resume_text[:15000]}],
+        raw = llm.chat([{"role": "user", "content": DRAFT_PROMPT + hint + "\nRESUME:\n" + resume_text[:15000]}],
                        max_tokens=4000, temperature=0.1)
     except ClientSetupError:
         raise
@@ -439,7 +443,10 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes | None, co
             raise ClientSetupError(f"unknown priority {priority!r}")
         priority = PRIORITY_PRESETS[priority]
     locs = parse_locations(locations, (facts or {}).get("country") or "France")
-    draft = draft_from_resume(resume_text, llm=llm)
+    try:
+        draft = draft_from_resume(resume_text, llm=llm, salary_min=salary_min)
+    except TypeError:                      # a replaced draft function without the salary hint
+        draft = draft_from_resume(resume_text, llm=llm)
     langs = languages or (["fr", "en"] if any(l["country_indeed"] == "france" for l in locs) else ["en"])
     queries = keywords_from_draft(draft, langs)
     if not queries:
@@ -453,6 +460,14 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes | None, co
     profile["scoring"]["target_roles"] = roles
     searches = build_searches(queries, [c["name"] for c in companies], locs, companies, salary_min, salary_max,
                               company_preset=company_preset, priority=priority, accept_recruiters=accept_recruiters)
+    # French queries only where French is spoken (no point searching "Directeur Marketing" in Dublin)
+    fr = {_fold(q) for q in ((draft.get("keywords") or {}).get("fr") or [])} - \
+         {_fold(q) for q in ((draft.get("keywords") or {}).get("en") or [])}
+    fr_markets = [l["label"] for l in searches["locations"] if l.get("country") in FRENCH_SPEAKING]
+    if fr and fr_markets and len(fr_markets) < len(searches["locations"]):
+        for q in searches["queries"]:
+            if _fold(q["query"]) in fr:
+                q["markets"] = fr_markets
 
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "resume_fixed.pdf").write_bytes(resume_pdf)

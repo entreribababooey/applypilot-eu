@@ -24,6 +24,8 @@ log = logging.getLogger(__name__)
 
 DEFAULT_POSTING_LANGUAGES = ["English", "French"]
 DEFAULT_CONTRACT_TYPES = ["CDI", "CDD", "VIE", "graduate_programme", "interim"]
+LEVEL_FLOOR_MIN_EUR = 70000      # a salary floor from this level on means a senior candidate
+
 DEFAULT_CAPS = {
     "language": 3,
     "unrelated_role": 3,
@@ -267,6 +269,33 @@ def build_score_prompt(profile: dict | None = None) -> str:
     else:
         seniority_rule = f"Any role asking for {years_cap}+ years of experience: at most {caps['over_senior']}."
 
+    # Level floor (client mode with a high salary floor, or scoring.level_floor_eur): roles well below
+    # the candidate's level are capped, since the candidate would not take them.
+    floor_eur = scoring.get("level_floor_eur")
+    if floor_eur is None:
+        try:
+            from applypilot.client import client_settings
+            floor_eur = (client_settings() or {}).get("salary_min")
+        except Exception:
+            floor_eur = None
+    try:
+        floor_eur = int(float(floor_eur)) if floor_eur else 0
+    except (TypeError, ValueError):
+        floor_eur = 0
+    if floor_eur >= LEVEL_FLOOR_MIN_EUR:
+        level = f"about {years} years of experience and " if years else ""
+        entry_level_rule = (f"Internship, graduate-programme, entry-level and junior roles are excluded: at most "
+                            f"{caps['excluded_contract']}.")
+        seniority_rule += (
+            f" LEVEL FLOOR: the candidate has {level}targets roles paid at least {floor_eur:,} EUR gross a year "
+            f"(about that much in CHF/GBP). Roles clearly below that level are at most 3: assistant, junior, "
+            f"coordinator, executive, specialist, associate, analyst, officer or representative individual-contributor "
+            f"roles, sales development (SDR/BDR), account executive, and any role whose posted pay is clearly below the "
+            f"floor. Manager roles without ownership of a team, a budget, a region or a global scope: at most 5. "
+            f"Director, Head of, VP, Lead / Senior Lead and senior managers owning a team, a region or a global scope "
+            f"are the targets and are NOT capped for seniority."
+        )
+
     # Positive / negative preferences & location note
     in_favour = _as_list(scoring.get("count_in_favour")) or _flatten_skills(prof)
     count_in_favour_str = (
@@ -315,6 +344,14 @@ def build_score_prompt(profile: dict | None = None) -> str:
     )
 
 
+def _client_floor():
+    try:
+        from applypilot.client import client_settings
+        return (client_settings() or {}).get("salary_min")
+    except Exception:
+        return None
+
+
 def _system_prompt(profile: dict | None = None) -> str:
     """Return the rendered scoring prompt, refreshing automatically when profile.json changes."""
     global _SYSTEM_PROMPT_CACHE
@@ -329,6 +366,7 @@ def _system_prompt(profile: dict | None = None) -> str:
             "work_authorization": prof.get("work_authorization"),
             "availability": prof.get("availability"),
             "skills_boundary": prof.get("skills_boundary"),
+            "client_floor": _client_floor(),
             "personal": {
                 "country": (prof.get("personal") or {}).get("country"),
                 "current_job_title": (prof.get("personal") or {}).get("current_job_title"),

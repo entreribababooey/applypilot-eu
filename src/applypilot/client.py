@@ -468,10 +468,48 @@ def _company_rank(row, index, settings) -> tuple[int, str]:
     return UNLISTED_RANK, ""
 
 
+# Titles never applied to in client mode (before any LLM call). JUNIOR_TITLES apply too when the
+# client's salary floor is at least SENIOR_FLOOR_EUR. Override with client.exclude_titles (regexes).
+INTERNSHIP_TITLES = [
+    r"^stage\b", r"\bstage\s*(de|en|d'|-|–|:|\(|\d)", r"\(stage\)", r"\bstagiaire", r"\bintern\b", r"\binterns\b",
+    r"\binternship", r"\balternan", r"\bapprenti", r"\bapprenticeship", r"\btrainee", r"\bwerkstudent",
+    r"\bworking student", r"\bpraktik", r"\btirocin", r"\bv\.?i\.?e\b", r"\bgraduate (programme|program|scheme)",
+    r"\bwork[- ]study", r"\bcontrat de professionnalisation",
+]
+JUNIOR_TITLES = [
+    r"\bjunior\b", r"\bjr\b", r"\bassistant\b", r"\bassistante\b", r"\bassistant\(e\)", r"\bentry[- ]level",
+    r"\bsales development representative", r"\bsdr\b", r"\bbdr\b", r"\bcdd\b.{0,12}\b\d+\s*mois",
+]
+SENIOR_FLOOR_EUR = 70000
+
+
+def excluded_title(title: str | None, settings: dict) -> str | None:
+    """The pattern a title matches when the client never wants such a role, else None."""
+    t = unicodedata.normalize("NFKC", str(title or "")).lower().strip()
+    if not t:
+        return None
+    patterns = settings.get("exclude_titles")
+    if patterns is None:
+        patterns = list(INTERNSHIP_TITLES)
+        try:
+            if float(settings.get("salary_min") or 0) >= SENIOR_FLOOR_EUR:
+                patterns += JUNIOR_TITLES
+        except (TypeError, ValueError):
+            pass
+    for p in patterns:
+        try:
+            if re.search(p, t):
+                return p
+        except re.error:
+            if p.lower() in t:
+                return p
+    return None
+
+
 def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     """Exclude postings that break the client's rules (before scoring). Returns counts."""
     settings = client_settings(cfg)
-    stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0, "excluded_country": 0}
+    stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0, "excluded_country": 0, "excluded_title": 0}
     if not settings:
         return stats
     conn = conn or get_connection()
@@ -482,7 +520,7 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     hard = bool(settings.get("salary_hard_filter", True)) and bool(floor)
     now = datetime.now(timezone.utc).isoformat()
     rows = conn.execute(
-        "SELECT url, company, site, strategy, salary, location, country FROM jobs "
+        "SELECT url, title, company, site, strategy, salary, location, country FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()
@@ -491,7 +529,10 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
         company = r["company"] or (r["site"] if r["strategy"] == "workday_api" else None)
         reason = None
         country = job_country(r)
-        if countries and country and country not in countries:
+        if excluded_title(r["title"], settings):
+            reason = f"role level or contract not wanted by the client ({r['title']})"
+            stats["excluded_title"] += 1
+        elif countries and country and country not in countries:
             reason = f"country {country} is not one of the client's countries ({', '.join(countries)})"
             stats["excluded_country"] += 1
         elif companies_only and _company_rank(r, index, settings)[0] >= UNLISTED_RANK:
@@ -510,9 +551,10 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
                 (f"{EXCLUDED_PREFIX}: {reason}", now, r["url"]),
             )
     conn.commit()
-    if stats["excluded_company"] or stats["excluded_salary"] or stats["excluded_country"]:
-        log.info("Client rules: %d checked, %d excluded (company), %d excluded (salary), %d excluded (country)",
-                 stats["checked"], stats["excluded_company"], stats["excluded_salary"], stats["excluded_country"])
+    if any(v for k, v in stats.items() if k != "checked"):
+        log.info("Client rules: %d checked, %d excluded (company), %d excluded (salary), %d excluded (country), "
+                 "%d excluded (internship / junior title)", stats["checked"], stats["excluded_company"],
+                 stats["excluded_salary"], stats["excluded_country"], stats["excluded_title"])
     return stats
 
 
