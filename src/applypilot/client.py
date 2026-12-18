@@ -36,6 +36,7 @@ Other options of the client block:
   accept_recruiters: true                  # recruitment-agency postings count as listed
   recruiter_rank: 250                      # their company rank in the priority
   fx: {CHF: 1.08, GBP: 1.20}               # EUR per unit, for salaries posted in other currencies
+  experience_years: [7, 8]                 # keep postings whose stated requirement fits this range
 """
 
 from __future__ import annotations
@@ -281,12 +282,14 @@ _COUNTRY_NAMES = {
     "United Kingdom": ["united kingdom", "royaume uni", "great britain", "england", "scotland", "wales",
                        "northern ireland"],
     "France": ["france"],
+    "Canada": ["canada", "ontario", "quebec", "british columbia", "colombie britannique", "alberta",
+               "nova scotia", "manitoba"],
     # Other countries are recognised too, so a posting there is known to be outside the client's list
     "United States": ["united states", "usa", "united states of america", "etats unis"],
     "Germany": ["germany", "deutschland", "allemagne"], "Netherlands": ["netherlands", "nederland", "pays bas"],
     "Spain": ["spain", "espana", "espagne"], "Italy": ["italy", "italia", "italie"], "Austria": ["austria", "osterreich"],
     "Portugal": ["portugal"], "Sweden": ["sweden", "sverige"], "Denmark": ["denmark", "danmark"],
-    "Norway": ["norway", "norge"], "Poland": ["poland", "polska"], "Canada": ["canada"], "India": ["india"],
+    "Norway": ["norway", "norge"], "Poland": ["poland", "polska"], "India": ["india"],
     "Singapore": ["singapore"], "United Arab Emirates": ["united arab emirates", "uae"],
 }
 _COUNTRY_CITIES = {
@@ -306,6 +309,9 @@ _COUNTRY_CITIES = {
                        "bristol", "cambridge", "oxford", "reading", "belfast", "cardiff", "liverpool", "sheffield",
                        "newcastle", "nottingham", "milton keynes", "slough", "guildford", "canary wharf",
                        "city of london", "greater london", "aberdeen"],
+    "Canada": ["toronto", "montreal", "vancouver", "calgary", "ottawa", "mississauga", "edmonton", "waterloo",
+               "laval", "gatineau", "halifax", "winnipeg", "quebec city", "ville de quebec", "markham", "burnaby",
+               "oakville", "brampton", "kitchener"],
     "France": ["paris", "lyon", "marseille", "toulouse", "nantes", "strasbourg", "montpellier", "bordeaux",
                "lille", "rennes", "grenoble", "la defense", "ile de france", "courbevoie", "puteaux", "nanterre",
                "boulogne billancourt", "issy les moulineaux", "levallois perret", "neuilly sur seine",
@@ -317,7 +323,8 @@ _COUNTRY_CODES = {"us": "United States", "de": "Germany", "nl": "Netherlands", "
                   "be": "Belgium", "uk": "United Kingdom", "gb": "United Kingdom", "fr": "France",
                   "zh": "Switzerland", "ge": "Switzerland", "vd": "Switzerland", "bs": "Switzerland",
                   "bl": "Switzerland", "zg": "Switzerland", "ti": "Switzerland", "sg": "Switzerland",
-                  "ag": "Switzerland", "ne": "Switzerland", "sz": "Switzerland", "vs": "Switzerland"}
+                  "ag": "Switzerland", "ne": "Switzerland", "sz": "Switzerland", "vs": "Switzerland",
+                  "on": "Canada", "qc": "Canada", "bc": "Canada", "ab": "Canada", "ns": "Canada", "mb": "Canada"}
 
 
 _UNAMBIGUOUS_CODES = {"us", "de", "nl", "es", "it", "uk", "gb", "ie", "is", "mc", "ch"}
@@ -360,7 +367,7 @@ def detect_country(location: str | None) -> str | None:
 _NUM = re.compile(r"(\d{1,3}(?:[\u00a0\u202f .,]\d{3})+|\d+(?:[.,]\d+)?)\s*(k|K)?")
 
 # EUR per unit (Banque de France, 7 Dec 2026; override with client.fx)
-FX_TO_EUR = {"EUR": 1.0, "CHF": 1.08, "GBP": 1.20, "USD": 0.92, "ISK": 0.00735}
+FX_TO_EUR = {"EUR": 1.0, "CHF": 1.08, "GBP": 1.20, "USD": 0.92, "ISK": 0.00735, "CAD": 0.64}
 
 
 def salary_currency(text: str | None) -> str:
@@ -369,6 +376,8 @@ def salary_currency(text: str | None) -> str:
         return "CHF"
     if "£" in t or re.search(r"(?<![A-Za-z])GBP(?![A-Za-z])", t):
         return "GBP"
+    if re.search(r"(?<![A-Za-z])CAD(?![A-Za-z])|\bC\$|CA\$|\$\s?CA\b|\$CAD", t):
+        return "CAD"
     if re.search(r"(?<![A-Za-z])ISK(?![A-Za-z])|\bkr\b|króna|krónur", t):
         return "ISK"
     if re.search(r"US\$|(?<![A-Za-z])USD(?![A-Za-z])", t) or ("$" in t and "€" not in t):
@@ -540,11 +549,80 @@ def excluded_title(title: str | None, settings: dict) -> str | None:
     return None
 
 
+# ── experience asked by the posting ─────────────────────────────────────────
+
+_YEARS = r"(?:years?|yrs?|ans|années|annees|jahre[n]?|anni|años|anos|jaar)"
+_EXP = r"(?:experience|expérience|experiencia|erfahrung|esperienza|ervaring|exp\b|track record|background|in (?:a |an )?[a-z])"
+_RANGE = re.compile(r"(?<![\d.,])(\d{1,2})\s*(?:\+\s*)?(?:-|–|—|to|à|a|bis|tot)\s*(\d{1,2})\s*\+?\s*" + _YEARS, re.I)
+_PLUS = re.compile(r"(?:(?:minimum|min\.?|at least|au moins|mindestens|almeno|over|more than|plus de)\s*(?:of\s*)?)?"
+                   r"(?<![\d.,])(\d{1,2})\s*(\+|plus)?\s*" + _YEARS, re.I)
+
+
+def experience_required(text: str | None) -> tuple[int, int | None] | None:
+    """(min, max) years of experience a posting asks for (max None = "X+ years"); None if not stated.
+    The most demanding mention wins ("8+ years in marketing, 3+ years managing a team" -> (8, None))."""
+    if not text:
+        return None
+    t = unicodedata.normalize("NFKC", str(text))
+    found: list[tuple[int, int | None]] = []
+    for m in _RANGE.finditer(t):
+        tail = t[m.end():m.end() + 80].lower()
+        head = t[max(0, m.start() - 60):m.start()].lower()
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if lo <= hi <= 30 and (re.search(_EXP, tail) or re.search(_EXP, head)):
+            found.append((lo, hi))
+    for m in _PLUS.finditer(t):
+        if any(r.start() <= m.start() < r.end() for r in _RANGE.finditer(t)):
+            continue
+        tail = t[m.end():m.end() + 80].lower()
+        head = t[max(0, m.start() - 60):m.start()].lower()
+        n = int(m.group(1))
+        if 1 <= n <= 30 and (re.search(_EXP, tail) or re.search(_EXP, head)):
+            found.append((n, None))
+    if not found:
+        return None
+    return max(found, key=lambda x: x[0])
+
+
+def experience_mismatch(text: str | None, wanted: list | tuple | None) -> str | None:
+    """Why a posting's experience requirement is outside the client's range, else None.
+    Kept: requirements compatible with the range (7-8 wanted: "5+", "7+", "5-8", "8-10" are kept,
+    "10+", "12 years", "3-5" are not). A posting that states nothing is kept."""
+    if not wanted:
+        return None
+    try:
+        lo_w, hi_w = int(wanted[0]), int(wanted[-1])
+    except (TypeError, ValueError, IndexError):
+        return None
+    req = experience_required(text)
+    if not req:
+        return None
+    lo, hi = req
+    if lo > hi_w:
+        return f"asks for {lo}{'+' if hi is None else f'-{hi}'} years of experience (client: {lo_w}-{hi_w})"
+    if hi is not None and hi < lo_w:
+        return f"asks for {lo}-{hi} years of experience (client: {lo_w}-{hi_w})"
+    return None
+
+
+def experience_range(settings: dict) -> list[int] | None:
+    raw = settings.get("experience_years")
+    if raw in (None, "", []):
+        return None
+    if isinstance(raw, str):
+        nums = [int(x) for x in re.findall(r"\d{1,2}", raw)]
+    elif isinstance(raw, (int, float)):
+        nums = [int(raw)]
+    else:
+        nums = [int(x) for x in raw]
+    return [min(nums), max(nums)] if nums else None
+
+
 def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     """Exclude postings that break the client's rules (before scoring). Returns counts."""
     settings = client_settings(cfg)
     stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0, "excluded_country": 0, "excluded_title": 0,
-             "excluded_agency": 0}
+             "excluded_agency": 0, "excluded_experience": 0}
     if not settings:
         return stats
     conn = conn or get_connection()
@@ -553,9 +631,11 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     countries = client_countries(settings)
     floor = settings.get("salary_min")
     hard = bool(settings.get("salary_hard_filter", True)) and bool(floor)
+    exp_range = experience_range(settings)
     now = datetime.now(timezone.utc).isoformat()
     rows = conn.execute(
-        "SELECT url, title, company, site, strategy, salary, location, country FROM jobs "
+        "SELECT url, title, company, site, strategy, salary, location, country, full_description, description "
+        "FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()
@@ -576,6 +656,9 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
         elif companies_only and _company_rank(r, index, settings)[0] >= UNLISTED_RANK:
             reason = f"company not on the client's list ({company or 'unknown company'})"
             stats["excluded_company"] += 1
+        elif (exp_why := experience_mismatch(r["full_description"] or r["description"], exp_range)):
+            reason = exp_why
+            stats["excluded_experience"] += 1
         elif hard:
             parsed = parse_salary(r["salary"], settings.get("fx"))
             if parsed and parsed[1] < float(floor):
@@ -591,9 +674,9 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     conn.commit()
     if any(v for k, v in stats.items() if k != "checked"):
         log.info("Client rules: %d checked, %d excluded (company), %d excluded (salary), %d excluded (country), "
-                 "%d excluded (internship / junior title), %d excluded (agency side)", stats["checked"],
-                 stats["excluded_company"], stats["excluded_salary"], stats["excluded_country"],
-                 stats["excluded_title"], stats["excluded_agency"])
+                 "%d excluded (internship / junior title), %d excluded (agency side), %d excluded (experience)",
+                 stats["checked"], stats["excluded_company"], stats["excluded_salary"], stats["excluded_country"],
+                 stats["excluded_title"], stats["excluded_agency"], stats["excluded_experience"])
     return stats
 
 

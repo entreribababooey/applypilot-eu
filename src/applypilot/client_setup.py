@@ -51,11 +51,11 @@ COUNTRIES = {
     "poland": ("poland", "Poland"), "pologne": ("poland", "Poland"),
     # No Indeed site: searched on LinkedIn only (LINKEDIN_ONLY)
     "iceland": ("iceland", "Iceland"), "islande": ("iceland", "Iceland"),
-    "monaco": ("monaco", "Monaco"), "royaume-uni": ("uk", "United Kingdom"), "great britain": ("uk", "United Kingdom"),
+    "monaco": ("monaco", "Monaco"), "quebec": ("canada", "Canada"), "québec": ("canada", "Canada"), "royaume-uni": ("uk", "United Kingdom"), "great britain": ("uk", "United Kingdom"),
     "grande bretagne": ("uk", "United Kingdom"), "schweiz": ("switzerland", "Switzerland"),
 }
 LINKEDIN_ONLY = {"iceland", "monaco"}
-FRENCH_SPEAKING = {"France", "Belgium", "Switzerland", "Luxembourg", "Monaco"}
+FRENCH_SPEAKING = {"France", "Belgium", "Switzerland", "Luxembourg", "Monaco", "Canada"}   # Canada: Québec
 PRIORITY_PRESETS = {"company": ["company", "location", "salary", "fit"],
                     "country": ["country", "company", "salary", "fit"]}
 PARIS_AREA = ["Paris", "Île-de-France", "Ile-de-France", "La Défense", "La Defense", "Hauts-de-Seine", "Puteaux",
@@ -338,6 +338,68 @@ def missing_facts(profile: dict) -> list[str]:
     return out
 
 
+def jobspy_location(loc: dict) -> dict:
+    """searches.yaml `locations` entry for a parsed location."""
+    item = {"location": loc["location"], "remote": False, "label": slugify(loc["location"]),
+            "country_indeed": loc["country_indeed"], "country": loc["country"]}
+    if not loc["city"]:
+        item["whole_country"] = True          # keep every result; the country rule checks it later
+    if loc["country_indeed"] in LINKEDIN_ONLY:
+        item["sites"] = ["linkedin"]          # Indeed has no site there
+        item["country_indeed"] = "france"     # unused by LinkedIn; JobSpy wants a known value
+    return item
+
+
+def set_client_locations(folder: Path, locations: str | list) -> dict:
+    """Replace a client's locations / countries (order = priority) in searches.yaml and client.json.
+    French queries keep searching only the French-speaking countries."""
+    import yaml
+    path = Path(folder) / "searches.yaml"
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    locs = parse_locations(locations)
+    old_fr = {lab for q in cfg.get("queries") or [] for lab in (q.get("markets") or [])}
+    cfg["locations"] = [jobspy_location(l) for l in locs]
+    cfg.setdefault("defaults", {})["country_indeed"] = cfg["locations"][0]["country_indeed"]
+    client = cfg.setdefault("client", {})
+    client["locations"] = [l["city"] or l["country"] for l in locs]
+    if "countries" in client or "country" in (client.get("priority") or []):
+        client["countries"] = list(dict.fromkeys(l["country"] for l in locs))
+    fr_markets = [l["label"] for l in cfg["locations"] if l.get("country") in FRENCH_SPEAKING]
+    for q in cfg.get("queries") or []:
+        if q.get("markets") and old_fr:
+            q["markets"] = fr_markets
+    path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    meta_path = Path(folder) / "client.json"
+    if meta_path.exists():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["locations"] = [l["location"] for l in locs]
+        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return cfg
+
+
+CLIENT_KEYS = {"accept_recruiters", "recruiter_rank", "experience_years", "salary_min", "salary_max",
+               "salary_hard_filter", "exclude_agencies", "agencies", "recruiters", "priority", "company_preset",
+               "companies_only", "search_by", "exclude_titles", "fx"}
+
+
+def set_client_option(folder: Path, key: str, value) -> dict:
+    """Set one option of the `client:` block of a client's searches.yaml."""
+    import yaml
+    if key not in CLIENT_KEYS:
+        raise ClientSetupError(f"unknown option {key!r} (known: {', '.join(sorted(CLIENT_KEYS))})")
+    path = Path(folder) / "searches.yaml"
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    if isinstance(value, str):
+        if key == "experience_years":
+            nums = [int(x) for x in re.findall(r"\d{1,2}", value)]
+            value = [min(nums), max(nums)] if nums else None
+        else:
+            value = yaml.safe_load(value)
+    cfg.setdefault("client", {})[key] = value
+    path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return cfg["client"]
+
+
 def build_searches(queries: list[str], company_names: list[str], locations: list[dict], companies: list[dict],
                    salary_min: int | None, salary_max: int | None, company_preset: str | None = None,
                    priority: list[str] | None = None, accept_recruiters: bool = False) -> dict:
@@ -356,16 +418,7 @@ def build_searches(queries: list[str], company_names: list[str], locations: list
             accept += [a for a in PARIS_AREA if a not in accept]
     accept += [a for a in ("Remote", "Télétravail") if a not in accept]
     french = any(loc["country_indeed"] == "france" for loc in locations)
-    jobspy_locations = []
-    for loc in locations:
-        item = {"location": loc["location"], "remote": False, "label": slugify(loc["location"]),
-                "country_indeed": loc["country_indeed"], "country": loc["country"]}
-        if not loc["city"]:
-            item["whole_country"] = True          # keep every result; the country rule checks it later
-        if loc["country_indeed"] in LINKEDIN_ONLY:
-            item["sites"] = ["linkedin"]          # Indeed has no site there
-            item["country_indeed"] = "france"     # unused by LinkedIn; JobSpy wants a known value
-        jobspy_locations.append(item)
+    jobspy_locations = [jobspy_location(loc) for loc in locations]
     return {
         "defaults": {"country_indeed": jobspy_locations[0]["country_indeed"], "results_per_site": 20, "hours_old": 168},
         "sites": ["indeed", "linkedin"],
@@ -420,7 +473,7 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes | None, co
                   facts: dict | None = None, languages: list[str] | None = None, root: Path | None = None,
                   operator_env: Path | None = None, llm=None, overwrite: bool = False,
                   company_preset: str | None = None, priority: str | list | None = None,
-                  accept_recruiters: bool = False) -> dict:
+                  accept_recruiters: bool = False, experience_years: str | list | None = None) -> dict:
     """Create ~/ApplyPilot-clients/<slug>/ ready for `applypilot run discover`. Returns a summary."""
     from applypilot import config as _config
     root = Path(root or CLIENTS_ROOT)
@@ -493,6 +546,9 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes | None, co
         "salary": [salary_min, salary_max], "missing_facts": missing_facts(profile), "keys_copied": copied,
     }
     (folder / "client.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if experience_years:
+        set_client_option(folder, "experience_years",
+                          experience_years if isinstance(experience_years, str) else str(experience_years))
     log.info("Client %s created in %s (%d companies, %d queries)", slug, folder, len(companies), len(queries))
     return summary
 

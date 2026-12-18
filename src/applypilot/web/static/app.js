@@ -1125,6 +1125,7 @@ routes.clients = async (view) => {
     priority: h("select", {}, h("option", { value: "company" }, "公司 > 地区 > 薪资 > 匹配度"),
       h("option", { value: "country" }, "国家 > 公司 > 薪资 > 匹配度")),
     recruiters: h("input", { type: "checkbox" }),
+    experience: h("input", { type: "text", placeholder: "7-8" }),
     smin: inp({ inputmode: "numeric", placeholder: "45000" }),
     smax: inp({ inputmode: "numeric", placeholder: "60000" }),
     email: inp({ type: "email" }), phone: inp(),
@@ -1152,6 +1153,7 @@ routes.clients = async (view) => {
         companies_b64: f.companies.files[0] ? await fileToB64(f.companies.files[0]) : "",
         companies_filename: f.companies.files[0] ? f.companies.files[0].name : "",
         company_preset: f.preset.value, priority: f.priority.value, accept_recruiters: f.recruiters.checked,
+        experience_years: f.experience.value.trim(),
         locations: f.locations.value, salary_min: f.smin.value.trim(), salary_max: f.smax.value.trim(), facts,
       } });
       mount(result, h("div", { class: "callout info" },
@@ -1202,6 +1204,7 @@ routes.clients = async (view) => {
         field("公司范围 / Company scope", f.preset, "The built-in list ranks Global 500 companies by their 2026 rank, then Euronext 100 companies not in it."),
         field("优先级 / Priority", f.priority, "Country-first: put countries in order in Locations (one per line)."),
         field("接受猎头 / Accept recruitment agencies", f.recruiters, "Agency postings count as listed; the agent never creates an agency account."),
+        field("经验要求 / Experience asked (years)", f.experience, "e.g. 7-8: postings asking clearly more (10+) or less (3-5) are skipped; postings that do not say are kept."),
         field("Locations, in order of preference", f.locations, "One per line: city, country — or just a country.", true),
         field("Minimum salary (EUR gross / year)", f.smin, "Postings that state a lower maximum are skipped."), field("Maximum salary", f.smax),
         field("Email used for applications", f.email), field("Phone", f.phone), field("Salutation", f.salutation),

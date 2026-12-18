@@ -793,6 +793,7 @@ def client_new(
     priority: str = typer.Option("company", "--priority", help="company (company > location > salary) or "
                                  "country (country > company > salary; give countries in order in --locations)."),
     recruiters: bool = typer.Option(False, "--recruiters", help="Accept recruitment-agency postings."),
+    experience: str = typer.Option("", "--experience", help='Experience band the postings should ask, e.g. "7-8".'),
     locations: str = typer.Option(..., "--locations", "-l", help="Ordered, ';'-separated, e.g. 'Paris, France; Lyon; Germany'."),
     salary: str = typer.Option("", "--salary", "-s", help="EUR gross per year: '45000-60000' or '45000'."),
     fact: list[str] = typer.Option([], "--fact", "-f", help="Profile fact key=value (repeat): email, phone, salutation, "
@@ -821,7 +822,7 @@ def client_new(
                             Path(companies).expanduser().read_bytes() if companies else None,
                             Path(companies).name if companies else "", locations, smin, smax, facts,
                             overwrite=overwrite, company_preset=preset or None, priority=priority,
-                            accept_recruiters=recruiters)
+                            accept_recruiters=recruiters, experience_years=experience or None)
     except (ClientSetupError, OSError) as exc:
         console.print(f"[red]Client not created:[/red] {exc}")
         raise typer.Exit(code=1)
@@ -834,6 +835,39 @@ def client_new(
         console.print(f"[yellow]  Still missing (forms will stop on these): {', '.join(res['missing_facts'])}[/yellow]")
         console.print(f"  Edit them with: applypilot client ui {res['slug']}  (Profile page)")
     console.print(f"Next: applypilot client run {res['slug']} discover score tailor")
+
+
+@client_app.command("countries")
+def client_countries(name: str = typer.Argument(..., help="Client name."),
+                     locations: str = typer.Argument(..., help='Countries / cities in priority order, '
+                                                     'e.g. "Switzerland; Ireland; Canada".')) -> None:
+    """Replace a client's countries (or cities); the order is the priority order."""
+    from applypilot.client_setup import ClientSetupError, set_client_locations
+    folder = _client_folder(name)
+    try:
+        cfg = set_client_locations(folder, locations)
+    except ClientSetupError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=1)
+    console.print("Locations: " + " > ".join(l["location"] for l in cfg["locations"]))
+    only_li = [l["location"] for l in cfg["locations"] if l.get("sites") == ["linkedin"]]
+    if only_li:
+        console.print(f"  LinkedIn only (no Indeed site): {', '.join(only_li)}")
+
+
+@client_app.command("set")
+def client_set(name: str = typer.Argument(..., help="Client name."),
+               key: str = typer.Argument(..., help="Option, e.g. accept_recruiters, experience_years, salary_min."),
+               value: str = typer.Argument(..., help='Value, e.g. false, "7-8", 95000.')) -> None:
+    """Change one client option in its searches.yaml, e.g. `applypilot client set jean accept_recruiters false`."""
+    from applypilot.client_setup import ClientSetupError, set_client_option
+    folder = _client_folder(name)
+    try:
+        client = set_client_option(folder, key, value)
+    except ClientSetupError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"{key} = {client[key]!r}")
 
 
 @client_app.command("list")

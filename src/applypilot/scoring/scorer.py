@@ -269,6 +269,19 @@ def build_score_prompt(profile: dict | None = None) -> str:
     else:
         seniority_rule = f"Any role asking for {years_cap}+ years of experience: at most {caps['over_senior']}."
 
+    # Experience band asked by the client (client.experience_years)
+    try:
+        from applypilot.client import client_settings, experience_range
+        band = experience_range(client_settings() or {})
+    except Exception:
+        band = None
+    if band:
+        seniority_rule += (
+            f" EXPERIENCE BAND: the candidate targets roles asking about {band[0]}-{band[1]} years of experience. "
+            f"A role whose requirement clearly starts above {band[1]} years (\"10+ years\", \"a decade\", \"15 years\"): "
+            f"at most 3. A role asking clearly less than {band[0]} years at most (e.g. \"2-4 years\"): at most 4."
+        )
+
     # In-house only (client mode with exclude_agencies, or scoring.in_house_only)
     in_house = scoring.get("in_house_only")
     if in_house is None:
@@ -369,6 +382,14 @@ def _client_floor():
         return None
 
 
+def _client_band():
+    try:
+        from applypilot.client import client_settings, experience_range
+        return experience_range(client_settings() or {})
+    except Exception:
+        return None
+
+
 def _client_in_house():
     try:
         from applypilot.client import client_settings, excludes_agencies
@@ -394,6 +415,7 @@ def _system_prompt(profile: dict | None = None) -> str:
             "skills_boundary": prof.get("skills_boundary"),
             "client_floor": _client_floor(),
             "client_in_house": _client_in_house(),
+            "client_band": _client_band(),
             "personal": {
                 "country": (prof.get("personal") or {}).get("country"),
                 "current_job_title": (prof.get("personal") or {}).get("current_job_title"),
