@@ -424,11 +424,21 @@ If ANY CAPTCHA or human-verification challenge blocks page access, login, or for
 2. Output RESULT:CAPTCHA so the application is handed over to the user to handle manually."""
 
 
+_SIGN_IN_WALLS = ("linkedin.com/signup", "linkedin.com/login", "linkedin.com/authwall", "linkedin.com/uas/",
+                  "linkedin.com/checkpoint")
+
+
+def is_sign_in_wall(url: str | None) -> bool:
+    """A job board's sign-up / sign-in page saved by mistake as the application link."""
+    u = str(url or "").lower()
+    return any(w in u for w in _SIGN_IN_WALLS)
+
+
 def _apply_url(job: dict) -> str:
     """The URL the agent should open: application_url when it is a real URL, else the posting URL."""
     for key in ("application_url", "url"):
         val = str(job.get(key) or "").strip()
-        if val and val.lower() not in ("none", "null") and val.startswith("http"):
+        if val and val.lower() not in ("none", "null") and val.startswith("http") and not is_sign_in_wall(val):
             return val
     return str(job.get("url") or "")
 

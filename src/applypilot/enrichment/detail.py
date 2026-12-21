@@ -709,6 +709,9 @@ def scrape_site_batch(
                 retries_in_a_row = 0
 
                 if status in ("ok", "partial"):
+                    from applypilot.apply.prompt import is_sign_in_wall
+                    if is_sign_in_wall(result.get("application_url")):
+                        result["application_url"] = None   # LinkedIn's sign-up page, not the employer's form
                     stats[status] += 1
                     conn.execute(
                         "UPDATE jobs SET full_description = ?, application_url = ?, "
