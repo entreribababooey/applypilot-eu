@@ -37,6 +37,7 @@ Other options of the client block:
   recruiter_rank: 250                      # their company rank in the priority
   fx: {CHF: 1.08, GBP: 1.20}               # EUR per unit, for salaries posted in other currencies
   experience_years: [7, 8]                 # keep postings whose stated requirement fits this range
+  min_employees: 2000                      # employers known to be smaller are excluded
 """
 
 from __future__ import annotations
@@ -157,7 +158,8 @@ def load_preset(name: str) -> list[dict]:
         with path.open(encoding="utf-8") as f:
             _PRESET_CACHE[name] = [
                 {"name": r["name"], "rank": int(r["rank"]), "match": r.get("match") or "auto",
-                 "aliases": [a.strip() for a in (r.get("aliases") or "").split(";") if a.strip()]}
+                 "aliases": [a.strip() for a in (r.get("aliases") or "").split(";") if a.strip()],
+                 **({"employees": int(r["employees"])} if (r.get("employees") or "").strip() else {})}
                 for r in csv.DictReader(f)]
     return _PRESET_CACHE[name]
 
@@ -549,6 +551,58 @@ def excluded_title(title: str | None, settings: dict) -> str | None:
     return None
 
 
+# ── company size ─────────────────────────────────────────────────────────────
+
+def parse_employees(value) -> tuple[int, int | None] | None:
+    """(low, high) headcount from 12000, "10,000+", "1,001 to 5,000", "5k-10k", "2 000 salariés"; None if unknown.
+    high None = open-ended."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return int(value), int(value)
+    t = str(value).lower().replace("\u00a0", " ").replace("\u202f", " ")
+    nums = []
+    for m in re.finditer(r"(\d{1,3}(?:[ ,.]\d{3})+|\d+)\s*(k)?", t):
+        n = int(re.sub(r"[ ,.]", "", m.group(1)))
+        nums.append(n * 1000 if m.group(2) else n)
+    if not nums:
+        return None
+    if "+" in t or "more than" in t or "plus de" in t or "over" in t:
+        return max(nums), None
+    if len(nums) >= 2:
+        return min(nums), max(nums)
+    return nums[0], nums[0]
+
+
+def company_sizes(settings: dict) -> dict[str, int]:
+    """Canonical company name -> employees, from the client's list and the built-in list."""
+    out = {}
+    for item in client_companies(settings):
+        if isinstance(item, dict) and item.get("employees") not in (None, ""):
+            size = parse_employees(item["employees"])
+            if size:
+                out[item["name"]] = size[1] if size[1] is not None else size[0]
+    return out
+
+
+def too_small(row, matched_name: str | None, sizes: dict, minimum: int) -> str | None:
+    """Why the employer is below the client's minimum headcount, else None (unknown sizes are kept).
+    Built-in list members without a figure have well over 2,000 employees."""
+    if not minimum:
+        return None
+    known = sizes.get(matched_name) if matched_name else None
+    if known is not None:
+        return f"{matched_name} has about {known:,} employees (client minimum {minimum:,})" if known < minimum else None
+    keys = row.keys() if hasattr(row, "keys") else []
+    size = parse_employees(row["company_employees"]) if "company_employees" in keys else None
+    if size:
+        lo, hi = size
+        top = hi if hi is not None else None
+        if top is not None and top < minimum:
+            return f"company size {row['company_employees']} employees (client minimum {minimum:,})"
+    return None
+
+
 # ── experience asked by the posting ─────────────────────────────────────────
 
 _YEARS = r"(?:years?|yrs?|ans|années|annees|jahre[n]?|anni|años|anos|jaar)"
@@ -622,7 +676,7 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     """Exclude postings that break the client's rules (before scoring). Returns counts."""
     settings = client_settings(cfg)
     stats = {"checked": 0, "excluded_company": 0, "excluded_salary": 0, "excluded_country": 0, "excluded_title": 0,
-             "excluded_agency": 0, "excluded_experience": 0}
+             "excluded_agency": 0, "excluded_experience": 0, "excluded_size": 0}
     if not settings:
         return stats
     conn = conn or get_connection()
@@ -632,10 +686,15 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     floor = settings.get("salary_min")
     hard = bool(settings.get("salary_hard_filter", True)) and bool(floor)
     exp_range = experience_range(settings)
+    try:
+        min_staff = int(settings.get("min_employees") or 0)
+    except (TypeError, ValueError):
+        min_staff = 0
+    sizes = company_sizes(settings) if min_staff else {}
     now = datetime.now(timezone.utc).isoformat()
     rows = conn.execute(
-        "SELECT url, title, company, site, strategy, salary, location, country, full_description, description "
-        "FROM jobs "
+        "SELECT url, title, company, site, strategy, salary, location, country, full_description, description, "
+        "company_employees FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()
@@ -656,6 +715,10 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
         elif companies_only and _company_rank(r, index, settings)[0] >= UNLISTED_RANK:
             reason = f"company not on the client's list ({company or 'unknown company'})"
             stats["excluded_company"] += 1
+        elif min_staff and (size_why := too_small(r, (match_company(company, index) or (0, None))[1], sizes,
+                                                  min_staff)):
+            reason = size_why
+            stats["excluded_size"] += 1
         elif (exp_why := experience_mismatch(r["full_description"] or r["description"], exp_range)):
             reason = exp_why
             stats["excluded_experience"] += 1
@@ -674,9 +737,10 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     conn.commit()
     if any(v for k, v in stats.items() if k != "checked"):
         log.info("Client rules: %d checked, %d excluded (company), %d excluded (salary), %d excluded (country), "
-                 "%d excluded (internship / junior title), %d excluded (agency side), %d excluded (experience)",
-                 stats["checked"], stats["excluded_company"], stats["excluded_salary"], stats["excluded_country"],
-                 stats["excluded_title"], stats["excluded_agency"], stats["excluded_experience"])
+                 "%d excluded (internship / junior title), %d excluded (agency side), %d excluded (experience), "
+                 "%d excluded (company size)", stats["checked"], stats["excluded_company"], stats["excluded_salary"],
+                 stats["excluded_country"], stats["excluded_title"], stats["excluded_agency"],
+                 stats["excluded_experience"], stats["excluded_size"])
     return stats
 
 

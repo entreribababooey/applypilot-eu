@@ -1717,6 +1717,7 @@ def clients_create(data: dict = Body(...)):
             company_preset=preset, priority=str(data.get("priority") or "company"),
             accept_recruiters=bool(data.get("accept_recruiters")),
             experience_years=str(data.get("experience_years") or "").strip() or None,
+            min_employees=num("min_employees"),
         )
     except ClientSetupError as e:
         raise HTTPException(400, str(e))

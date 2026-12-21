@@ -155,6 +155,7 @@ _ALL_COLUMNS: dict[str, str] = {
     "site": "TEXT",
     "company": "TEXT",
     "country": "TEXT",          # country the posting was searched in (client mode)
+    "company_employees": "TEXT",  # employer headcount as the job board gives it ("10,000+")
     "strategy": "TEXT",
     "discovered_at": "TEXT",
     # Enrichment

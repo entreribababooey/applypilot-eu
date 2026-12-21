@@ -98,6 +98,8 @@ def extract_resume_text(pdf_bytes: bytes) -> str:
 _NAME_COLS = ("company", "companies", "name", "entreprise", "societe", "nom", "firm", "employer", "公司", "公司名称")
 _RANK_COLS = ("rank", "ranking", "rang", "classement", "fortune", "global 500", "排名")
 _ALIAS_COLS = ("aliases", "alias", "autres noms", "other names", "别名")
+_EMP_COLS = ("employees", "employes", "effectif", "effectifs", "headcount", "staff", "company size", "taille",
+             "nombre de salaries", "salaries", "员工", "员工人数", "员工数", "规模")
 
 
 def parse_company_list(data: bytes, filename: str) -> list[dict]:
@@ -135,7 +137,8 @@ def parse_company_list(data: bytes, filename: str) -> list[dict]:
 
     rank_i = col(_RANK_COLS)
     alias_i = col(_ALIAS_COLS, skip={rank_i})
-    name_i = col(_NAME_COLS, skip={rank_i, alias_i})
+    emp_i = col(_EMP_COLS, skip={rank_i, alias_i})
+    name_i = col(_NAME_COLS, skip={rank_i, alias_i, emp_i})
     if name_i is None and rank_i is None:
         # no header: "Name" or "Name;rank" / "rank;Name" lines
         data_rows, name_i, rank_i = rows, 0, None
@@ -161,6 +164,11 @@ def parse_company_list(data: bytes, filename: str) -> list[dict]:
                 item["rank"] = int(m.group())
         if alias_i is not None and alias_i < len(r) and r[alias_i]:
             item["aliases"] = [a.strip() for a in re.split(r"[;,/|]", r[alias_i]) if a.strip()]
+        if emp_i is not None and emp_i < len(r) and r[emp_i]:
+            from applypilot.client import parse_employees
+            size = parse_employees(r[emp_i])
+            if size:
+                item["employees"] = size[1] if size[1] is not None else size[0]
         companies.append(item)
     if not companies:
         raise ClientSetupError("no company names found in the list")
@@ -377,7 +385,7 @@ def set_client_locations(folder: Path, locations: str | list) -> dict:
     return cfg
 
 
-CLIENT_KEYS = {"accept_recruiters", "recruiter_rank", "experience_years", "salary_min", "salary_max",
+CLIENT_KEYS = {"min_employees", "accept_recruiters", "recruiter_rank", "experience_years", "salary_min", "salary_max",
                "salary_hard_filter", "exclude_agencies", "agencies", "recruiters", "priority", "company_preset",
                "companies_only", "search_by", "exclude_titles", "fx"}
 
@@ -473,7 +481,8 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes | None, co
                   facts: dict | None = None, languages: list[str] | None = None, root: Path | None = None,
                   operator_env: Path | None = None, llm=None, overwrite: bool = False,
                   company_preset: str | None = None, priority: str | list | None = None,
-                  accept_recruiters: bool = False, experience_years: str | list | None = None) -> dict:
+                  accept_recruiters: bool = False, experience_years: str | list | None = None,
+                  min_employees: int | None = None) -> dict:
     """Create ~/ApplyPilot-clients/<slug>/ ready for `applypilot run discover`. Returns a summary."""
     from applypilot import config as _config
     root = Path(root or CLIENTS_ROOT)
@@ -546,6 +555,8 @@ def create_client(name: str, resume_pdf: bytes, companies_file: bytes | None, co
         "salary": [salary_min, salary_max], "missing_facts": missing_facts(profile), "keys_copied": copied,
     }
     (folder / "client.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if min_employees:
+        set_client_option(folder, "min_employees", int(min_employees))
     if experience_years:
         set_client_option(folder, "experience_years",
                           experience_years if isinstance(experience_years, str) else str(experience_years))

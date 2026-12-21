@@ -138,6 +138,8 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str,
             location_str = f"{location_str} (Remote)" if location_str else "Remote"
 
         strategy = "jobspy"
+        raw_staff = row.get("company_num_employees")
+        staff = str(raw_staff).strip() if raw_staff is not None and str(raw_staff) not in ("nan", "None", "") else None
 
         # If JobSpy gave us a full description, promote it directly
         full_description = None
@@ -155,10 +157,10 @@ def store_jobspy_results(conn: sqlite3.Connection, df, source_label: str,
         try:
             conn.execute(
                 "INSERT INTO jobs (url, title, salary, description, location, site, company, country, strategy, "
-                "discovered_at, full_description, application_url, detail_scraped_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "discovered_at, full_description, application_url, detail_scraped_at, company_employees) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (url, title, salary, description, location_str, site_label, company, country, strategy, now,
-                 full_description, apply_url, detail_scraped_at),
+                 full_description, apply_url, detail_scraped_at, staff),
             )
             new += 1
         except sqlite3.IntegrityError:

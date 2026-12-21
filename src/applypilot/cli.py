@@ -794,6 +794,7 @@ def client_new(
                                  "country (country > company > salary; give countries in order in --locations)."),
     recruiters: bool = typer.Option(False, "--recruiters", help="Accept recruitment-agency postings."),
     experience: str = typer.Option("", "--experience", help='Experience band the postings should ask, e.g. "7-8".'),
+    min_employees: int = typer.Option(0, "--min-employees", help="Skip employers known to have fewer employees."),
     locations: str = typer.Option(..., "--locations", "-l", help="Ordered, ';'-separated, e.g. 'Paris, France; Lyon; Germany'."),
     salary: str = typer.Option("", "--salary", "-s", help="EUR gross per year: '45000-60000' or '45000'."),
     fact: list[str] = typer.Option([], "--fact", "-f", help="Profile fact key=value (repeat): email, phone, salutation, "
@@ -822,7 +823,8 @@ def client_new(
                             Path(companies).expanduser().read_bytes() if companies else None,
                             Path(companies).name if companies else "", locations, smin, smax, facts,
                             overwrite=overwrite, company_preset=preset or None, priority=priority,
-                            accept_recruiters=recruiters, experience_years=experience or None)
+                            accept_recruiters=recruiters, experience_years=experience or None,
+                            min_employees=min_employees or None)
     except (ClientSetupError, OSError) as exc:
         console.print(f"[red]Client not created:[/red] {exc}")
         raise typer.Exit(code=1)
