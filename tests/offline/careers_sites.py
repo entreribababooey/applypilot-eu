@@ -17,7 +17,7 @@ import _common  # noqa: E402,F401  (import path)
 from applypilot import client_export as ce  # noqa: E402
 from applypilot.client import build_company_index, client_companies, client_settings  # noqa: E402
 from applypilot.database import init_db  # noqa: E402
-from applypilot.discovery import careers, workday  # noqa: E402
+from applypilot.discovery import careers, pace, workday  # noqa: E402
 
 (folder / "searches.yaml").write_text("""
 queries:
@@ -44,7 +44,7 @@ class Clock:
         Clock.now += s
 
 
-careers.time = Clock
+pace.time = Clock
 
 # ── addresses ──
 pw = careers.parse_workday
@@ -236,7 +236,7 @@ names = ["UBS", "Nestlé", "Novartis", "Barclays", "HSBC", "AstraZeneca"]
 seeds.write_text("company,url\n" + "".join(f"{n},https://s{i}.wd3.myworkdayjobs.com/Careers\n" for i, n in enumerate(names)),
                  encoding="utf-8")
 real_sites = careers.Sites
-careers.Sites = lambda c, i: real_sites(c, i, seeds=seeds)
+careers.Sites = lambda c, i: real_sites(c, i, seeds=seeds, others=None)
 conn.execute("DELETE FROM jobs")
 conn.commit()
 state_file = folder / "careers_sites.json"
@@ -245,7 +245,7 @@ state_file.unlink()
 got = run(first=1)                                                                  # refused once: waits, loses nothing
 assert (got["new"], got["left"]) == (6, 0), got
 assert hits[1][0] - hits[0][0] >= 30 and hits[1][1] == hits[0][1]
-assert min(b[0] - a[0] for a, b in zip(hits, hits[1:])) >= careers.Pace.BASE - 1e-6  # never two at once
+assert min(b[0] - a[0] for a, b in zip(hits, hits[1:])) >= careers.Pace().base - 1e-6  # never two at once
 assert run()["new"] == 0 and not hits                                               # a second run repeats nothing
 run(gap=9.0)
 careers.PACE = careers.Pace()

@@ -8,8 +8,8 @@ Two uses:
 Where a site is comes from the postings already in the database (their application links name the
 site) and from data/workday_sites.csv. That file holds candidates: an address is used only when the
 site answers, and what works or not is remembered in careers_sites.json in the client's folder.
-Workday sites are read through the JSON their own pages use; Phenom and SuccessFactors sites through
-their public search page in the browser.
+Workday sites are read here through the JSON their own pages use; Phenom, SuccessFactors and Eightfold
+in career_systems.py (data/career_sites.csv).
 """
 
 import csv
@@ -18,7 +18,6 @@ import json
 import logging
 import re
 import sqlite3
-import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,11 +30,14 @@ from applypilot.client import (
     excludes_agencies, is_agency, match_company,
 )
 from applypilot.database import get_connection
+from applypilot.discovery import career_systems as systems
 from applypilot.discovery import workday
+from applypilot.discovery.pace import Pace, SlowDown
 
 log = logging.getLogger(__name__)
 
 SITES_CSV = Path(__file__).resolve().parent.parent / "data" / "workday_sites.csv"
+OTHERS_CSV = SITES_CSV.with_name("career_sites.csv")
 RETRY_BAD_AFTER_DAYS = 14
 RESULTS_PER_SEARCH = 20
 PAGES_PER_SEARCH = 4            # the next page is read only while titles still fit
@@ -89,9 +91,11 @@ def _key(site: dict) -> str:
 class Sites:
     """Career sites per employer (canonical name of the client's list)."""
 
-    def __init__(self, conn: sqlite3.Connection, index: list, seeds: Path | None = SITES_CSV) -> None:
+    def __init__(self, conn: sqlite3.Connection, index: list, seeds: Path | None = SITES_CSV,
+                 others: Path | None = OTHERS_CSV) -> None:
         self.index = index
         self.workday: dict[str, list[dict]] = {}
+        self.others: dict[str, list[dict]] = {}     # Phenom, SuccessFactors, Eightfold
         self.pages: dict[str, list[str]] = {}
         self.refused: set[str] = set()          # sites that refused in this run
         self._state_path = config.APP_DIR / "careers_sites.json"
@@ -109,6 +113,10 @@ class Sites:
             with open(seeds, encoding="utf-8") as fh:
                 for r in csv.DictReader(fh):
                     self._add(r["company"], r["url"])
+        if seeds and others and Path(others).exists():
+            with open(others, encoding="utf-8") as fh:
+                for r in csv.DictReader(fh):
+                    self._add_other(self.name(r["company"]), systems.parse_site(r["url"], r["system"]))
         PACE.gap = max(PACE.gap, self.last_gap())       # start at the speed the last run ended with
 
     def name(self, company: str | None) -> str | None:
@@ -116,14 +124,32 @@ class Sites:
         return m[1] if m else None
 
     def _add(self, company: str, link: str) -> None:
-        site, page = parse_workday(link), search_page(link)
-        name = self.name(company) if (site or page) else None
+        site, page, other = parse_workday(link), search_page(link), systems.parse_site(link)
+        name = self.name(company) if (site or page or other) else None
         if not name:
             return
+        self._add_other(name, other)
         if site and all(_key(s) != _key(site) for s in self.workday.setdefault(name, [])):
             self.workday[name].append({**site, "name": name})
         if page and page not in self.pages.setdefault(name, []):
             self.pages[name].append(page)
+
+    def _add_other(self, name: str | None, site: dict | None) -> None:
+        """One site per host, preferably in English and with the domain that Eightfold asks for."""
+        if not name or not site:
+            return
+        known = self.others.setdefault(name, [])
+        same = next((s for s in known if s["base_url"] == site["base_url"] and s["kind"] == site["kind"]), None)
+        if same is None:
+            known.append({**site, "name": name})
+        elif (site["site_id"].endswith("/en") and not same["site_id"].endswith("/en")) or \
+                (site.get("domain") and not same.get("domain")):
+            same.update(site)
+
+    def not_on_workday(self) -> list[dict]:
+        """The other systems' sites of employers that cannot be searched on Workday."""
+        return [s for name, ss in self.others.items() for s in ss
+                if self.usable(s) and not any(self.usable(w) for w in self.workday.get(name, []))]
 
     def usable(self, site: dict) -> bool:
         s = self._state.get(_key(site))
@@ -157,51 +183,7 @@ class Sites:
 
 # ── Workday ──────────────────────────────────────────────────────────────────
 
-class SlowDown(Exception):
-    """A site keeps answering "too many requests"."""
-
-
-class Pace:
-    """One request at a time for all Workday sites: they share servers, so they are counted together."""
-
-    BASE, SLOWEST = 5.0, 12.0       # seconds between two requests (seen in use: 4 s is still refused at times)
-    WAITS = (30, 60)                # after a refusal; then the site is given up for now
-
-    def __init__(self) -> None:
-        self.gap, self._next = self.BASE, 0.0
-        self.refused_in_a_row = 0   # sites given up one after the other
-
-    def call(self, fn, *args, **kw):
-        for wait in (*self.WAITS, None):
-            left = self._next - time.time()
-            if left > 0:
-                time.sleep(left)
-            self._next = time.time() + self.gap
-            try:
-                out = fn(*args, **kw)
-            except urllib.error.HTTPError as e:
-                if e.code != 429:
-                    raise
-                self.gap = min(self.gap * 1.5, self.SLOWEST)
-                if wait is None:
-                    self.refused_in_a_row += 1
-                    raise SlowDown("too many requests") from e
-                asked = str((e.headers or {}).get("Retry-After") or "")
-                wait = min(max(int(asked) if asked.isdigit() else 0, wait), 300)
-                log.info("Too many requests: waiting %d s, then one request every %.1f s", wait, self.gap)
-                self._next = time.time() + wait
-            else:
-                self.refused_in_a_row = 0
-                self.gap = max(self.gap * 0.97, self.BASE)
-                return out
-
-    @property
-    def blocked(self) -> bool:
-        """Several sites in a row refused: it is the connection that is limited, not one site."""
-        return self.refused_in_a_row >= 3
-
-
-PACE = Pace()
+PACE = Pace()            # for all Workday sites together: they share servers
 
 
 def _search(sites: Sites, site: dict, text: str, facets: dict | None = None, offset: int = 0) -> dict | None:
@@ -252,6 +234,35 @@ def _same_place(wanted: str | None, places: str) -> bool:
     return bool(country) and city == _fold(country) and country in others
 
 
+def _read_other(sites: Sites, site: dict, ask):
+    """What a Phenom, SuccessFactors or Eightfold site answers; None when it does not, with the reason logged."""
+    where = f"{site['name']} ({systems.LABELS[site['kind']]})"
+    try:
+        out = ask()
+    except SlowDown:
+        sites.refused.add(_key(site))
+        log.warning("%s: refuses for now, too many requests", where)
+        return None
+    except systems.NotAllowed as e:
+        sites.note(site, False)
+        log.info("%s: left out, %s", where, e)
+        return None
+    except systems.Unreadable as e:
+        sites.note(site, False)
+        log.info("%s: not readable: %s", where, e)
+        return None
+    except urllib.error.HTTPError as e:
+        if e.code in (400, 401, 403, 404, 405, 410, 422):
+            sites.note(site, False)
+        log.info("%s: does not answer programs (HTTP %s)", where, e.code)
+        return None
+    except Exception as e:
+        log.warning("%s: career site not reached: %s", where, e)
+        return None
+    sites.note(site, True)
+    return out
+
+
 def find_role(sites: Sites, company: str, title: str, location: str | None, checker=None) -> dict:
     """Look one role up on the employer's own site.
 
@@ -284,7 +295,17 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
                 continue
             return {"status": "live", "link": public_url(site, p["externalPath"], info),
                     "text": workday.strip_html(info.get("jobDescription") or "")}
-    if checker is not None:
+    for site in sites.others.get(name, []) if name else []:
+        if not sites.usable(site) or _key(site) in sites.refused:
+            continue
+        rows = _read_other(sites, site, lambda: systems.listing(site, title, [], pages=1))  # noqa: B023
+        if rows is None:
+            continue
+        answered = True
+        for r in rows:
+            if title_key(r["title"]) == want and _same_place(location, " | ".join(r["places"])):
+                return {"status": "candidate", "links": (r.get("links") or [r["url"]])[:2]}
+    if checker is not None and not answered:
         for page in (sites.pages.get(name) or [])[:2] if name else []:
             got = checker.search(page.replace("{q}", quote_plus(title)), title)
             if got is None:
@@ -301,6 +322,8 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
 _MARKETING_TERMS = ("omnichannel", "crm", "brand", "ecommerce", "e commerce", "loyalty", "campaign", "campaigns",
                     "customer engagement", "customer experience", "customer communications", "customer lifecycle",
                     "customer journey", "customer retention", "customer acquisition", "client engagement", "communications")
+# Added later: not part of the note "searched today", so that sites searched before are not searched again
+_LATER_TERMS = ("consumer experience", "consumer engagement", "digital experience")
 _MARKETING_FIELDS = {"growth", "martech", "demand generation", "lead generation", "acquisition growth"}
 # Words that name the field only together ("demand planning" and "power generation" are other jobs)
 _PAIRS = ("demand generation", "lead generation")
@@ -318,7 +341,7 @@ def title_terms(queries: list[str], extra: list[str] | None = None) -> set[str]:
                 text = text.replace(f" {pair} ", " ")
         terms |= {w for w in text.split() if len(w) > 2 and w not in _LEVEL_WORDS}
     if "marketing" in terms:
-        terms |= set(_MARKETING_TERMS)
+        terms |= {*_MARKETING_TERMS, *_LATER_TERMS}
     return terms | {_fold(x) for x in extra or [] if _fold(x)}
 
 
@@ -436,6 +459,46 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
     return out, complete
 
 
+def search_other(sites: Sites, site: dict, queries: list[str], terms: set[str], settings: dict,
+                 known: set[str]) -> tuple[list[dict], bool]:
+    """search_employer for a site that is not on Workday."""
+    countries = client_countries(settings)
+    found: dict[str, dict] = {}
+    for q in queries:
+        pause.wait_if_paused("discover")
+        rows = _read_other(sites, site, lambda: systems.listing(site, q, countries, lambda t: in_field(t, terms)))  # noqa: B023
+        if rows is None:
+            return [], False
+        for r in rows:
+            if in_field(r["title"], terms) and not excluded_title(r["title"], settings):
+                found.setdefault(r["ref"], r)
+    out, complete = [], True
+    for r in found.values():
+        place = next((x for x in r["places"] if systems.country_of(x) in countries), None) if countries else \
+            (r["places"] or [""])[0]
+        if place is None:
+            continue
+        apply_path = urlparse(r.get("apply") or "").path.removesuffix("/apply")
+        if any((k.startswith(site["base_url"]) and re.search(rf"/{re.escape(r['ref'])}(?:/|$|\?)", k)) or
+               ("/job/" in apply_path and apply_path in k) for k in known):
+            continue
+        try:
+            text = systems.full_text(site, r)
+        except SlowDown:
+            sites.refused.add(_key(site))
+            log.warning("%s: refuses for now, too many requests", site["name"])
+            complete = False
+            break
+        except Exception as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code in (404, 410):
+                continue                          # closed in the meantime
+            log.info("%s: no description for %s (%s); `enrich` will read the page", site["name"], r["title"], e)
+            text = ""
+        out.append({"url": r["url"], "title": r["title"], "company": site["name"], "country": systems.country_of(place),
+                    "location": place, "description": text})
+    return out, complete
+
+
 def store(conn: sqlite3.Connection, jobs: list[dict]) -> int:
     now = datetime.now(timezone.utc).isoformat()
     new = 0
@@ -464,16 +527,47 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
     terms = title_terms(queries, settings.get("title_words"))
     searches = short_queries(queries)
     known = {r[0] for r in conn.execute("SELECT url FROM jobs UNION SELECT application_url FROM jobs") if r[0]}
-    every = [s for name, ss in sites.workday.items() for s in ss if sites.usable(s)
-             and not (excludes_agencies(settings) and is_agency(name, settings.get("agencies")))]
+    def wanted(site: dict) -> bool:
+        return sites.usable(site) and not (excludes_agencies(settings) and is_agency(site["name"], settings.get("agencies")))
+
+    every = [s for ss in sites.workday.values() for s in ss if wanted(s)]
+    others = [s for s in sites.not_on_workday() if wanted(s)]
     # the same searches done a few hours ago are not repeated: a second run continues the first
-    sign = hashlib.sha1(json.dumps([searches, sorted(terms), client_countries(settings)]).encode()).hexdigest()[:12]
+    signed = [searches, sorted(terms - set(_LATER_TERMS)), client_countries(settings)]
+    sign = hashlib.sha1(json.dumps(signed).encode()).hexdigest()[:12]
     todo = [s for s in every if not sites.done(s, sign)]
-    stats = {"sites": len(every), "found": 0, "new": 0, "bad": 0, "left": 0}
+    others_todo = [s for s in others if not sites.done(s, sign)]
+    stats = {"sites": len(every) + len(others), "found": 0, "new": 0, "bad": 0, "left": 0}
     if not searches:
         return stats
     typed = site_searches(searches)
-    log.info("Career sites: %d employers to search%s, one request every %.1f s, at least %d minutes", len(todo),
+
+    def finish(site: dict, jobs: list[dict], complete: bool, to_go: int) -> None:
+        nonlocal known
+        new = store(conn, jobs)
+        known |= {j["url"] for j in jobs}
+        stats["found"] += len(jobs)
+        stats["new"] += new
+        if jobs or complete:
+            log.info("%s: %s (%d to go)", site["name"], f"{new} new matching postings" if new else "nothing new", to_go)
+        if complete:
+            sites.mark(site, sign)
+        sites.save()
+
+    if others_todo:
+        log.info("Career sites not on Workday: %d employers to search%s", len(others_todo),
+                 f" ({len(others) - len(others_todo)} done in the last {SEARCH_AGAIN_HOURS} hours)"
+                 if len(others_todo) < len(others) else "")
+    for i, site in enumerate(others_todo, 1):
+        try:
+            jobs, complete = search_other(sites, site, typed, terms, settings, known)
+        except Exception:
+            log.exception("%s: career site search failed", site["name"])
+            continue
+        finish(site, jobs, complete, len(others_todo) - i)
+        stats["left"] += not complete and sites.usable(site)
+
+    log.info("Career sites on Workday: %d employers to search%s, one request every %.1f s, at least %d minutes", len(todo),
              f" ({len(every) - len(todo)} done in the last {SEARCH_AGAIN_HOURS} hours)" if len(todo) < len(every) else "",
              PACE.gap, max(1, round(len(todo) * (len(typed) + 1) * PACE.gap / 60)))
     queue, again = [(site, False) for site in todo], []
@@ -489,20 +583,11 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
         except Exception:
             log.exception("%s: career site search failed", site["name"])
         else:
-            new = store(conn, jobs)
-            known |= {j["url"] for j in jobs}
-            stats["found"] += len(jobs)
-            stats["new"] += new
-            if jobs or complete:
-                log.info("%s: %s (%d to go)", site["name"], f"{new} new matching postings" if new else "nothing new",
-                         len(queue) + len(again))
-            if complete:
-                sites.mark(site, sign)
-            sites.save()
+            finish(site, jobs, complete, len(queue) + len(again))
         if not queue and again and not second:
             queue, again = [(x, True) for x in again], []
-    stats["left"] = len(queue) + len(again)
-    stats["bad"] = sum(1 for s in every if not sites.usable(s))
+    stats["left"] += len(queue) + len(again)
+    stats["bad"] = sum(1 for s in every + others if not sites.usable(s))
     sites.save()
     log.info("Career sites done: %d new postings; %d of %d addresses did not work and are left out from now on",
              stats["new"], stats["bad"], stats["sites"])
