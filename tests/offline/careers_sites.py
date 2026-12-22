@@ -278,4 +278,12 @@ got = run(hosts=["s3", "s4", "s5"])
 assert (got["new"], got["left"]) == (3, 3) and "s5" not in {h for _, h in hits}, got
 hits.clear()
 assert run()["left"] == 3 and not hits
+
+# an address that finds nothing at all is left out, and said so
+workday._urlopen = lambda req, timeout=30: io.BytesIO(b'{"total": 0, "jobPostings": []}')
+careers.PACES.clear()
+gone = {"base_url": "https://bayer.wd103.myworkdayjobs.com", "tenant": "bayer", "site_id": "Old", "name": "Bayer"}
+assert careers.centre(gone) == "wd103"
+assert careers.search_employer(one, gone, ["marketing", "omnichannel"], {"marketing"}, client_settings(), set()) == ([], False)
+assert not one.usable(gone)
 print("career sites OK")

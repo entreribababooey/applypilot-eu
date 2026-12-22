@@ -246,6 +246,13 @@ assert find(sites, "Dell", "Marketing Director", "Dublin, Ireland")["links"] == 
 assert find(sites, "Bayer AG", "Head of Growth", "Zurich")["status"] == "absent"
 assert find(sites, "ABB", "Head of Growth", "Zurich")["status"] == "unknown"                            # does not answer programs
 
+# ── a site that has moved finds nothing at all ──
+workday._urlopen = lambda req, timeout=30: io.BytesIO(b'{"data": {"positions": [], "count": 0}}')
+systems._robots["https://moved.test"] = []
+moved = {**systems.parse_site("https://moved.test/careers?domain=x.test", "eightfold"), "name": "Bayer"}
+assert careers.search_other(sites, moved, ["marketing"], {"marketing"}, client_settings(), set()) == ([], False)
+assert not sites.usable(moved)
+
 # ── the list that comes with the tool: every address is readable and every employer is on the client's list ──
 shipped = real_sites(conn, sites.index)
 assert sum(len(v) for v in shipped.others.values()) >= 35 and all(s["name"] == n for n, ss in shipped.others.items() for s in ss)

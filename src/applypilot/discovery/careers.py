@@ -434,6 +434,10 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
         if q == "omnichannel" and all_read:           # every posting that speaks of marketing was read: no need
             continue
         data, by_country = _search(sites, site, q, facets), bool(facets)
+        if data is not None and i == 0 and not data.get("total") and not data.get("jobPostings") and q == "marketing":
+            sites.note(site, False, "finds nothing")  # a large employer without one posting: it has moved away
+            log.info("%s: left out, its search on Workday finds nothing at all", site["name"])
+            return [], False
         if data and i == 0 and countries:
             facets = country_facets(data, countries)
             if facets is not None and not any(facets.values()):

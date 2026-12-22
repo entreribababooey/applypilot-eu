@@ -316,6 +316,8 @@ def _ef_list(site: dict, text: str, countries: list[str], keep, pages: int) -> l
             start += len(rows)
             if not rows or start >= int(got.get("count") or 0) or not any(keep(r.get("name") or "") for r in rows):
                 break
+    if countries and not out:                                          # nothing there, or nothing anywhere?
+        site["hits"] = int(_ef_get(site, "search", "", {"domain": _ef_domain(site), "query": text, "start": 0}).get("count") or 0)
     return list(out.values())
 
 
