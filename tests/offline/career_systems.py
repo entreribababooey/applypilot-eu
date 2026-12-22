@@ -52,6 +52,8 @@ assert at("https://jobs.x.test/Mexico/job/Mexico-City-Head-of-Y/1163155201/")["k
 assert at("https://jobs.x.test/careers/job/562949975079670-head?domain=x.test") == \
     {"kind": "eightfold", "base_url": "https://jobs.x.test", "site_id": "careers", "domain": "x.test"}
 assert at("https://jobs.x.test/careers?pid=563018698045566&sort_by=timestamp")["kind"] == "eightfold"
+assert at("https://ab12.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/fr/sites/CX_1/job/42/?x=1") == \
+    {"kind": "oracle", "base_url": "https://ab12.fa.us2.oraclecloud.com", "site_id": "CX_1"}
 for other in ("https://career4.successfactors.com/career?x=1", "https://x.test/en/job/new-york/manager/3456/47800059136", None,
               "https://roche.wd3.myworkdayjobs.com/roche-ext/job/Basel/Head_2025-1", "https://x.test/careers"):
     assert at(other) is None, other
@@ -114,6 +116,24 @@ def eightfold(url):
     return {"data": {"positions": rows, "count": len(rows)}} if "pcsx" in url else {"positions": rows, "count": len(rows)}
 
 
+def oracle(url):
+    q = {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+    assert q["expand"] and "siteNumber=CX_9" in q["finder"], url
+    if "Details" in url:
+        return {"items": [{"Id": "71", "ExternalDescriptionStr": LONG, "ExternalQualificationsStr": "<p>MBA</p>"}]}
+    assert 'keyword="' in q["finder"], url
+    rows = [("71", "Marketing Director", "DUBLIN, Ireland", "IE", [("Geneva, Switzerland", "CH")]),
+            ("72", "Brand Marketing Lead", "Paris, TX, United States", "US", []), ("73", "Head of Growth Marketing", "Geneva", "CH", [])]
+    if "selectedLocationsFacet=300;301," in q["finder"]:
+        rows = [r for r in rows if r[0] != "72"]
+    return {"items": [{"TotalJobsCount": len(rows) if "selectedLocationsFacet" in q["finder"] else 900,
+                       "locationsFacet": [{"Id": 100, "Name": "United States"}, {"Id": 300, "Name": "Switzerland"},
+                                          {"Id": 301, "Name": "Canada"}, {"Id": 302, "Name": "Geneva, Switzerland"}],
+                       "requisitionList": [{"Id": i, "Title": t, "PrimaryLocation": p, "PrimaryLocationCountry": c,
+                                            "secondaryLocations": [{"Name": n, "CountryCode": k} for n, k in more]}
+                                           for i, t, p, c, more in rows]}]}
+
+
 def fake_urlopen(req, timeout=30):
     url, body = req.full_url, json.loads(req.data) if req.data else None
     host = urlparse(url).hostname
@@ -126,6 +146,8 @@ def fake_urlopen(req, timeout=30):
         return io.BytesIO(json.dumps(phenom(url, body)).encode())
     if host in ("nestle.test", "swissre.test"):
         return io.BytesIO(successfactors(url, host == "nestle.test").encode())
+    if host == "dell.test":
+        return io.BytesIO(json.dumps(oracle(url)).encode())
     if host == "bayer.test" or (host == "vodafone.test" and "/api/apply/" in url):
         return io.BytesIO(json.dumps(eightfold(url)).encode())
     if host == "vodafone.test" and url.endswith("/careers"):
@@ -148,6 +170,7 @@ Vodafone Group,eightfold,https://vodafone.test/careers
 Heineken,successfactors,https://heineken.test
 ABB,phenom,https://abb.test/us/en
 Orange,phenom,https://orange.test/gb/en
+Dell Technologies,oracle,https://dell.test/hcmUI/CandidateExperience/en/sites/CX_9
 """, encoding="utf-8")
 robots["heineken.test"] = "User-agent: *\nDisallow: /search"
 robots["nestle.test"] = "User-agent: *\nDisallow: /talentcommunity/"
@@ -158,14 +181,19 @@ got = careers.run_careers_discovery(conn=conn)
 rows = {(r["company"], r["title"]): dict(r) for r in conn.execute("SELECT * FROM jobs")}
 assert set(rows) == {("Allianz", "Head of Omnichannel"), ("Nestlé", "Head of Connected Consumer Experience"),
                      ("Nestlé", "Brand Director"), ("Swiss Re", "Marketing Director"), ("Bayer", "Marketing Director Europe"),
-                     ("Vodafone Group", "Marketing Director Europe")}, rows.keys()     # no intern, no Texas, no India
+                     ("Vodafone Group", "Marketing Director Europe"), ("Dell Technologies", "Marketing Director"),
+                     ("Dell Technologies", "Head of Growth Marketing")}, rows.keys()     # no intern, no Texas, no India
 assert all(len(r["full_description"]) > 1000 and r["fit_score"] is None for r in rows.values())
 r = rows[("Nestlé", "Head of Connected Consumer Experience")]
 assert (r["country"], r["location"]) == ("Switzerland", "Vevey, VD, Switzerland"), r["location"]
 assert r["url"] == "https://nestle.test/job/Head-of-Connected-Consumer-Experience/1200000001/"
 assert rows[("Allianz", "Head of Omnichannel")]["url"] == "https://allianz.test/global/en/job/P1"
 assert rows[("Bayer", "Marketing Director Europe")]["location"] == "Zurich,Zurich,Switzerland"
-assert got["new"] == 6 and got["left"] == 1 and got["bad"] == 2, got                    # Orange is asked again another time
+dell = rows[("Dell Technologies", "Marketing Director")]
+assert (dell["url"], dell["location"], dell["country"]) == \
+    ("https://dell.test/hcmUI/CandidateExperience/en/sites/CX_9/job/71", "Geneva, Switzerland", "Switzerland"), dict(dell)
+assert "MBA" in dell["full_description"] and rows[("Dell Technologies", "Head of Growth Marketing")]["location"] == "Geneva"
+assert got["new"] == 8 and got["left"] == 1 and got["bad"] == 2, got                    # Orange is asked again another time
 assert [c[3]["selected_fields"] for c in calls if c[1] == "allianz.test" and c[3] and c[3]["ddoKey"] == "refineSearch"] == \
     [{}, {"country": ["Switzerland"]}] * 2                                               # only the client's countries are read
 assert not any("/search" in c[2] for c in calls if c[1] == "heineken.test")             # robots.txt says no: not searched
@@ -189,15 +217,22 @@ known = {"https://x.wd3.myworkdayjobs.com/en-US/Ext/job/Basel/P1"}
 assert careers.search_other(sites, site, ["marketing"], terms, client_settings(), known) == ([], True)
 assert site not in sites.not_on_workday() and sites.others["Nestlé"][0] in sites.not_on_workday()   # Workday first, once
 
+sites._add("Dell", "https://dell.wd1.myworkdayjobs.com/External/job/Dublin/Old_R1")                    # an old link
+sites._add("Dell", "https://dell.test/hcmUI/CandidateExperience/en/sites/Students/job/5")
+dell = sites.others["Dell Technologies"]
+assert len(dell) == 1 and dell[0]["site_id"] == "CX_9" and dell[0] in sites.not_on_workday()            # Oracle is searched all the same
+
 # ── one role ──
 find = careers.find_role
 got = find(sites, "Allianz SE", "Head of Omnichannel", "Basel, Switzerland")
 assert got == {"status": "candidate", "links": ["https://allianz.test/global/en/job/P1", "https://allianz.test/global/en/job/XXP1GLOBAL"]}, got
 assert find(sites, "Swiss Re", "Marketing Director", "Vevey, Switzerland")["links"] == ["https://swissre.test/job/Marketing-Director/1200000001/"]
+assert find(sites, "Dell", 'Marketing Director; "EMEA"', "Dublin, Ireland")["status"] == "absent"
+assert find(sites, "Dell", "Marketing Director", "Dublin, Ireland")["links"] == [dell[0]["base_url"] + "/hcmUI/CandidateExperience/en/sites/CX_9/job/71"]
 assert find(sites, "Bayer AG", "Head of Growth", "Zurich")["status"] == "absent"
 assert find(sites, "ABB", "Head of Growth", "Zurich")["status"] == "unknown"                            # does not answer programs
 
 # ── the list that comes with the tool: every address is readable and every employer is on the client's list ──
 shipped = real_sites(conn, sites.index)
-assert sum(len(v) for v in shipped.others.values()) >= 17 and all(s["name"] == n for n, ss in shipped.others.items() for s in ss)
+assert sum(len(v) for v in shipped.others.values()) >= 28 and all(s["name"] == n for n, ss in shipped.others.items() for s in ss)
 print("career systems OK")

@@ -8,8 +8,8 @@ Two uses:
 Where a site is comes from the postings already in the database (their application links name the
 site) and from data/workday_sites.csv. That file holds candidates: an address is used only when the
 site answers, and what works or not is remembered in careers_sites.json in the client's folder.
-Workday sites are read here through the JSON their own pages use; Phenom, SuccessFactors and Eightfold
-in career_systems.py (data/career_sites.csv).
+Workday sites are read here through the JSON their own pages use; Phenom, SuccessFactors, Eightfold and
+Oracle in career_systems.py (data/career_sites.csv).
 """
 
 import csv
@@ -116,7 +116,7 @@ class Sites:
         if seeds and others and Path(others).exists():
             with open(others, encoding="utf-8") as fh:
                 for r in csv.DictReader(fh):
-                    self._add_other(self.name(r["company"]), systems.parse_site(r["url"], r["system"]))
+                    self._add_other(self.name(r["company"]), systems.parse_site(r["url"], r["system"]), listed=True)
         PACE.gap = max(PACE.gap, self.last_gap())       # start at the speed the last run ended with
 
     def name(self, company: str | None) -> str | None:
@@ -134,8 +134,9 @@ class Sites:
         if page and page not in self.pages.setdefault(name, []):
             self.pages[name].append(page)
 
-    def _add_other(self, name: str | None, site: dict | None) -> None:
-        """One site per host, preferably in English and with the domain that Eightfold asks for."""
+    def _add_other(self, name: str | None, site: dict | None, listed: bool = False) -> None:
+        """One site per host, preferably in English and with the domain that Eightfold asks for. An Oracle host
+        has several sites (students, one country...): the one of career_sites.csv (`listed`) counts."""
         if not name or not site:
             return
         known = self.others.setdefault(name, [])
@@ -143,13 +144,14 @@ class Sites:
         if same is None:
             known.append({**site, "name": name})
         elif (site["site_id"].endswith("/en") and not same["site_id"].endswith("/en")) or \
-                (site.get("domain") and not same.get("domain")):
+                (site.get("domain") and not same.get("domain")) or (listed and site["kind"] == systems.ORACLE):
             same.update(site)
 
     def not_on_workday(self) -> list[dict]:
-        """The other systems' sites of employers that cannot be searched on Workday."""
-        return [s for name, ss in self.others.items() for s in ss
-                if self.usable(s) and not any(self.usable(w) for w in self.workday.get(name, []))]
+        """The other systems' sites, except those that only show what the employer has on Workday.
+        Oracle replaces Workday instead: an employer with both has moved, and old links still name Workday."""
+        return [s for name, ss in self.others.items() for s in ss if self.usable(s) and
+                (s["kind"] == systems.ORACLE or not any(self.usable(w) for w in self.workday.get(name, [])))]
 
     def usable(self, site: dict) -> bool:
         s = self._state.get(_key(site))

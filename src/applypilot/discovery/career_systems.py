@@ -1,9 +1,10 @@
-"""Career sites that do not run on Workday: Phenom, SuccessFactors and Eightfold.
+"""Career sites that do not run on Workday: Phenom, SuccessFactors, Eightfold and Oracle.
 
 Each system answers in its own way, but the same way at every employer that uses it:
 - Phenom: POST {site}/widgets, the JSON call of the site's own search page; filter by country name.
 - SuccessFactors: the search page itself (HTML), filtered by country code.
 - Eightfold: GET {site}/api/pcsx/search (older sites: /api/apply/v2/jobs), one place at a time.
+- Oracle Recruiting Cloud: GET {site}/hcmRestApi/.../recruitingCEJobRequisitions; filter by the id of a country.
 
 A posting is {"title", "url", "places": [...], "ref", "links": [other addresses of the same page]}.
 robots.txt is read first; a site that closes its search to programs is left alone.
@@ -16,7 +17,7 @@ import urllib.error
 import urllib.request
 import urllib.robotparser
 from html import unescape
-from urllib.parse import parse_qs, urlencode, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
@@ -26,10 +27,11 @@ from applypilot.discovery.pace import Pace
 
 log = logging.getLogger(__name__)
 
-PHENOM, SUCCESSFACTORS, EIGHTFOLD = "phenom", "successfactors", "eightfold"
-LABELS = {PHENOM: "Phenom", SUCCESSFACTORS: "SuccessFactors", EIGHTFOLD: "Eightfold"}
+PHENOM, SUCCESSFACTORS, EIGHTFOLD, ORACLE = "phenom", "successfactors", "eightfold", "oracle"
+LABELS = {PHENOM: "Phenom", SUCCESSFACTORS: "SuccessFactors", EIGHTFOLD: "Eightfold", ORACLE: "Oracle"}
 MAX_PAGES = 5
 PHENOM_SIZE = 100
+ORACLE_SIZE = 200
 _AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 _ISO = {"Switzerland": "CH", "Ireland": "IE", "Iceland": "IS", "Luxembourg": "LU", "Monaco": "MC", "Belgium": "BE",
         "United Kingdom": "GB", "France": "FR", "Canada": "CA"}
@@ -58,6 +60,9 @@ def parse_site(url: str | None, kind: str | None = None) -> dict | None:
     if not p.scheme.startswith("http") or not host or re.search(r"\bsuccessfactors\.(com|eu)$|\bsapsf\.", host):
         return None
     base = f"https://{host}"
+    oracle = re.match(r"^/hcmUI/CandidateExperience/[\w-]+/sites/([\w-]+)", p.path, re.I)
+    if oracle:
+        return _site(ORACLE, base, oracle.group(1))
     locale = re.match(r"^/([a-z]{2,10}(?:-[a-z]{2,10})?)/([a-z]{2}(?:-[a-z]{2})?)(?=/job/|/?$)", p.path, re.I)
     if locale and (kind == PHENOM or (kind is None and "/job/" in p.path)):
         return _site(PHENOM, base, f"{locale.group(1)}/{locale.group(2)}".lower())
@@ -285,10 +290,66 @@ def _ef_text(site: dict, job: dict) -> str:
     return str(got.get("jobDescription") or got.get("job_description") or "")
 
 
+# ── Oracle Recruiting Cloud ──────────────────────────────────────────────────
+
+def _oracle(site: dict, resource: str, expand: str, finder: str) -> dict:
+    # Without `expand` the answer holds the number of postings but not the postings
+    got = _json(_ask(site, f"/hcmRestApi/resources/latest/{resource}?onlyData=true&expand={expand}&finder="
+                     + quote(finder, safe=";,=")))
+    if not isinstance(got.get("items"), list):
+        raise Unreadable("no search results in the answer")
+    return (got["items"] or [{}])[0]
+
+
+def _oracle_list(site: dict, text: str, countries: list[str], keep, pages: int) -> list[dict]:
+    words = " ".join(re.sub(r"[^\w&+/ -]", " ", text).split())           # , ; = " have a meaning in the finder
+
+    def ask(start: int, picked: list[str]) -> tuple[list[dict], int, dict]:
+        where = f",selectedLocationsFacet={';'.join(picked)}" if picked else ""
+        got = _oracle(site, "recruitingCEJobRequisitions", "requisitionList.secondaryLocations",
+                      f'findReqs;siteNumber={site["site_id"]},facetsList=LOCATIONS,limit={ORACLE_SIZE},offset={start},'
+                      f'keyword="{words}"{where},sortBy=RELEVANCY')
+        return got.get("requisitionList") or [], int(got.get("TotalJobsCount") or 0), got
+
+    def place(name: str | None, code: str | None) -> str:
+        country = next((c for c, iso in _ISO.items() if iso == code), code or "")
+        name = str(name or "").strip()
+        return name if not country or country_of(name) == country else ", ".join(x for x in (name, country) if x)
+
+    picked: list[str] = []
+    jobs, total, first = ask(0, picked)
+    if countries and total > len(jobs):
+        picked = [str(f["Id"]) for f in first.get("locationsFacet") or []
+                  if isinstance(f, dict) and f.get("Id") and str(f.get("Name") or "").strip() in countries]
+        if picked:
+            jobs, total, _ = ask(0, picked)
+    out, seen = [], 0
+    for page in range(pages):
+        if page:
+            jobs, _, _ = ask(seen, picked)
+        seen += len(jobs)
+        for j in jobs:
+            if not j.get("Id"):
+                continue
+            places = [place(j.get("PrimaryLocation"), j.get("PrimaryLocationCountry"))] + \
+                [place(x.get("Name"), x.get("CountryCode")) for x in j.get("secondaryLocations") or [] if isinstance(x, dict)]
+            out.append({"title": j.get("Title") or "", "ref": str(j["Id"]), "places": [x for x in dict.fromkeys(places) if x],
+                        "url": f"{site['base_url']}/hcmUI/CandidateExperience/en/sites/{site['site_id']}/job/{j['Id']}"})
+        if not jobs or seen >= total or not any(keep(j.get("Title") or "") for j in jobs):
+            break
+    return out
+
+
+def _oracle_text(site: dict, job: dict) -> str:
+    got = _oracle(site, "recruitingCEJobRequisitionDetails", "all", f'ById;Id="{job["ref"]}",siteNumber={site["site_id"]}')
+    return "\n".join(str(got[k]) for k in ("ExternalDescriptionStr", "ExternalResponsibilitiesStr", "ExternalQualificationsStr")
+                     if got.get(k))
+
+
 # ── the same two questions for every system ──────────────────────────────────
 
-_LIST = {PHENOM: _phenom_list, SUCCESSFACTORS: _sf_list, EIGHTFOLD: _ef_list}
-_TEXT = {PHENOM: _phenom_text, SUCCESSFACTORS: _sf_text, EIGHTFOLD: _ef_text}
+_LIST = {PHENOM: _phenom_list, SUCCESSFACTORS: _sf_list, EIGHTFOLD: _ef_list, ORACLE: _oracle_list}
+_TEXT = {PHENOM: _phenom_text, SUCCESSFACTORS: _sf_text, EIGHTFOLD: _ef_text, ORACLE: _oracle_text}
 
 
 def listing(site: dict, text: str, countries: list[str], keep=lambda title: True, pages: int = MAX_PAGES) -> list[dict]:
