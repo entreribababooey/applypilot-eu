@@ -701,6 +701,30 @@ def experience_range(settings: dict) -> list[int] | None:
     return [min(nums), max(nums)] if nums else None
 
 
+# The AI took points off for a requirement of 9 to 14 years, or "a decade"
+_YEARS_REASON = re.compile(r"\b(?:9|1[0-4])\s*\+?\s*(?:(?:-|\u2013|to)\s*\d+\s*\+?\s*)?(?:years|yrs|ans)\b|\bdecade\b", re.I)
+
+
+def reopen_postings(conn, experience_changed: bool = False) -> dict:
+    """After a change of the client's rules: judge the excluded postings again, and let the AI score those that
+    now pass. With `experience_changed`, also those it marked down for the years they ask for."""
+    marked = EXCLUDED_PREFIX + "%"
+    excluded = "SELECT url FROM jobs WHERE score_reasoning LIKE ? AND apply_status IS NULL"
+    before = {r[0] for r in conn.execute(excluded, (marked,))}
+    blank = "UPDATE jobs SET fit_score = NULL, score_reasoning = NULL, scored_at = NULL, priority_rank = NULL WHERE "
+    conn.execute(blank + "score_reasoning LIKE ? AND apply_status IS NULL", (marked,))
+    apply_client_filters(conn)
+    back = before - {r[0] for r in conn.execute(excluded, (marked,))}
+    again = []
+    if experience_changed:
+        again = [r[0] for r in conn.execute("SELECT url, score_reasoning FROM jobs WHERE fit_score BETWEEN 1 AND 5 "
+                                            "AND apply_status IS NULL AND score_reasoning NOT LIKE ?", (marked,))
+                 if _YEARS_REASON.search(r[1] or "")]
+        conn.executemany(blank + "url = ?", [(u,) for u in again])
+    conn.commit()
+    return {"back": len(back), "again": len(again)}
+
+
 def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     """Exclude postings that break the client's rules (before scoring). Returns counts."""
     settings = client_settings(cfg)

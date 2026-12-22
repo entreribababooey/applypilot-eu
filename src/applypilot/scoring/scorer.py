@@ -278,8 +278,9 @@ def build_score_prompt(profile: dict | None = None) -> str:
     if band:
         seniority_rule += (
             f" EXPERIENCE BAND: the candidate targets roles asking about {band[0]}-{band[1]} years of experience. "
-            f"A role whose requirement clearly starts above {band[1]} years (\"10+ years\", \"a decade\", \"15 years\"): "
-            f"at most 3. A role asking clearly less than {band[0]} years at most (e.g. \"2-4 years\"): at most 4."
+            f"A role whose requirement clearly starts above {band[1]} years (\"{band[1] + 2}+ years\"): "
+            f"at most 3. A role asking clearly less than {band[0]} years at most (e.g. \"{max(1, band[0] - 5)}-{max(2, band[0] - 3)} years\"): at most 4. "
+            f"Anything in between, also \"{band[1]} years\", is no reason to take points off."
         )
 
     # In-house only (client mode with exclude_agencies, or scoring.in_house_only)

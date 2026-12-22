@@ -433,6 +433,15 @@ def set_client_option(folder: Path, key: str, value) -> dict:
     return cfg["client"]
 
 
+def set_client_years(folder: Path, years: int) -> int:
+    """The client's total years of experience, in his profile.json (the AI compares postings with it)."""
+    path = Path(folder) / "profile.json"
+    profile = json.loads(path.read_text(encoding="utf-8"))
+    profile.setdefault("experience", {})["years_of_experience_total"] = str(int(years))
+    path.write_text(json.dumps(profile, indent=2, ensure_ascii=False), encoding="utf-8")
+    return int(years)
+
+
 def build_searches(queries: list[str], company_names: list[str], locations: list[dict], companies: list[dict],
                    salary_min: int | None, salary_max: int | None, company_preset: str | None = None,
                    priority: list[str] | None = None, accept_recruiters: bool = False) -> dict:

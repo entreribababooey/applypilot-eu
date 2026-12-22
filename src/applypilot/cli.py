@@ -900,15 +900,36 @@ def client_countries(name: str = typer.Argument(..., help="Client name."),
 def client_set(name: str = typer.Argument(..., help="Client name."),
                key: str = typer.Argument(..., help="Option, e.g. accept_recruiters, experience_years, salary_min."),
                value: str = typer.Argument(..., help='Value, e.g. false, "7-8", 95000.')) -> None:
-    """Change one client option in its searches.yaml, e.g. `applypilot client set jean accept_recruiters false`."""
-    from applypilot.client_setup import ClientSetupError, set_client_option
+    """Change one client option in its searches.yaml, e.g. `applypilot client set jean accept_recruiters false`.
+    `years_total 13` writes the client's own years of experience in his profile. Postings excluded under the old
+    rules are judged again; those that now pass wait for the next `client run NAME score`."""
+    import subprocess
+    import sys
+    from applypilot.client_setup import ClientSetupError, set_client_option, set_client_years
     folder = _client_folder(name)
     try:
-        client = set_client_option(folder, key, value)
-    except ClientSetupError as e:
+        if key == "years_total":
+            console.print(f"{key} = {set_client_years(folder, int(value))}")
+        else:
+            console.print(f"{key} = {set_client_option(folder, key, value)[key]!r}")
+    except (ClientSetupError, ValueError) as e:
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1)
-    console.print(f"{key} = {client[key]!r}")
+    if (folder / "applypilot.db").exists():
+        args = ["client-recheck"] + ["--experience"] * (key in ("experience_years", "years_total"))
+        raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", *args], env=_client_env(folder)))
+
+
+@app.command("client-recheck", hidden=True)
+def client_recheck(experience: bool = typer.Option(False, "--experience")) -> None:
+    """The part of `applypilot client set` that runs in the client's data folder."""
+    from applypilot.client import reopen_postings
+    from applypilot.database import init_db
+    got = reopen_postings(init_db(), experience)
+    if got["back"] or got["again"]:
+        console.print(f"{got['back']} postings are no longer excluded, {got['again']} more are to be scored again.")
+    else:
+        console.print("No posting is affected.")
 
 
 @client_app.command("list")
