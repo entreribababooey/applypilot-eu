@@ -18,7 +18,7 @@ from applypilot.apply.duplicates import same_employer, title_key
 from applypilot.apply.prompt import is_sign_in_wall
 from applypilot.client import (
     BOARD_ONLY_PENALTY, EXCLUDED_PREFIX, UNLISTED_RANK, _company_rank, _fold, apply_client_filters,
-    build_company_index, client_companies, client_settings, compute_priority, job_country,
+    build_company_index, client_companies, client_countries, client_settings, compute_priority, job_country,
 )
 from applypilot.database import get_connection
 
@@ -444,6 +444,9 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
         if res["status"] == "live" and res["link"] in links:
             continue                              # two boards leading to one page of the employer
         links.add(res["link"])
+        if res["status"] == "live" and not item["country"] and client_countries(settings) and not res.get("manual"):
+            out["check"].append({**item, "note": "链接有效，但看不出在哪个国家，请看一眼"})
+            continue
         out[{"live": "ready", "closed": "closed"}.get(res["status"], "check")].append(item)
     for u in reread:                              # full text read, but scoring again did not work
         r = conn.execute("SELECT fit_score, score_reasoning FROM jobs WHERE url = ?", (u,)).fetchone()

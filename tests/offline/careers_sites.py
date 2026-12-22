@@ -68,7 +68,7 @@ assert careers.title_terms(["Head of Finance"]) == {"finance"}                  
 LONG = "<p>" + "Lead the marketing team in Europe. " * 40 + "</p>"
 POSTINGS = {
     "/job/Basel/Head-of-Growth_1": dict(title="Head of Growth", location="Basel", country="Switzerland"),
-    "/job/Basel/Head-of-Growth_2": dict(title="Head of Growth", location="Seoul", country="Korea"),
+    "/job/Basel/Head-of-Growth_2": dict(title="Head of Growth", location="Building 7", country="Ruritania"),
     "/job/Basel/Brand-Marketing-Director_3": dict(title="Brand Marketing Director", location="Kaiseraugst",
                                                   additionalLocations=["London"], country="Switzerland"),
     "/job/Basel/Marketing-Intern_4": dict(title="Marketing Intern", location="Basel", country="Switzerland"),

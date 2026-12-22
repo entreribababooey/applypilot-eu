@@ -295,10 +295,26 @@ _COUNTRY_NAMES = {
     "Norway": ["norway", "norge"], "Poland": ["poland", "polska"], "India": ["india"],
     "Singapore": ["singapore"], "United Arab Emirates": ["united arab emirates", "uae"],
 }
+# The rest of the world, only to know that a posting is not in the client's countries (";" separates spellings)
+_ELSEWHERE = {n: names.split(";")[0].title() for names in (
+    "japan;japon;tokyo;osaka", "china;chine;shanghai;beijing;shenzhen", "hong kong;hong kong sar", "taiwan", "south korea;"
+    "korea;republic of korea;coree du sud;seoul", "australia;australie;sydney;melbourne", "new zealand;nouvelle zelande",
+    "brazil;brasil;bresil;sao paulo", "mexico;mexique", "argentina;argentine", "chile;chili", "colombia;colombie", "peru;perou",
+    "costa rica", "panama", "puerto rico", "ecuador", "uruguay", "guatemala", "dominican republic", "finland;finlande;suomi",
+    "czech republic;czechia;republique tcheque", "slovakia;slovaquie", "hungary;hongrie", "romania;roumanie", "bulgaria;bulgarie",
+    "greece;grece", "croatia;croatie", "slovenia;slovenie", "serbia;serbie", "bosnia and herzegovina", "albania", "north macedonia",
+    "estonia;estonie", "latvia;lettonie", "lithuania;lituanie", "ukraine", "russia;russian federation;russie", "belarus",
+    "turkey;turkiye;turquie;istanbul", "cyprus;chypre", "malta;malte", "israel", "saudi arabia;arabie saoudite;riyadh", "qatar",
+    "kuwait;koweit", "bahrain", "oman", "jordan", "lebanon;liban", "iraq", "egypt;egypte;cairo", "morocco;maroc;casablanca",
+    "tunisia;tunisie", "algeria;algerie", "south africa;afrique du sud;johannesburg", "nigeria", "kenya", "ghana", "senegal",
+    "ivory coast;cote d ivoire", "cameroon;cameroun", "ethiopia", "pakistan", "bangladesh", "sri lanka", "nepal",
+    "thailand;thailande;bangkok", "vietnam;viet nam", "malaysia;malaisie;kuala lumpur", "indonesia;indonesie;jakarta",
+    "philippines;manila", "kazakhstan", "uzbekistan", "azerbaijan", "armenia", "georgia", "liechtenstein", "andorra",
+    "bangalore;bengaluru;hyderabad;mumbai;gurgaon;pune", "dubai;abu dhabi") for n in names.split(";")}
 _COUNTRY_CITIES = {
     "Switzerland": ["zurich", "geneva", "geneve", "genf", "basel", "bale", "lausanne", "bern", "berne", "zug",
                     "lugano", "lucerne", "luzern", "winterthur", "st gallen", "neuchatel", "nyon", "baar",
-                    "schaffhausen", "aarau", "vevey", "montreux", "rolle", "plan les ouates"],
+                    "schaffhausen", "aarau", "rotkreuz", "vevey", "montreux", "rolle", "plan les ouates"],
     "Ireland": ["dublin", "cork", "galway", "limerick", "waterford", "county dublin", "co dublin", "kildare",
                 "athlone", "sligo", "drogheda", "dundalk", "kilkenny"],
     "Iceland": ["reykjavik", "kopavogur", "hafnarfjordur", "akureyri", "gardabaer"],
@@ -307,7 +323,7 @@ _COUNTRY_CITIES = {
     "Monaco": ["monte carlo", "fontvieille", "la condamine"],
     "Belgium": ["brussels", "bruxelles", "brussel", "antwerp", "anvers", "antwerpen", "ghent", "gand", "gent",
                 "liege", "leuven", "louvain", "namur", "charleroi", "mechelen", "wavre", "zaventem", "diegem",
-                "mons", "hasselt", "bruges", "brugge", "louvain la neuve", "brussels region", "flanders", "wallonia"],
+                "mons", "aalst", "hasselt", "bruges", "brugge", "louvain la neuve", "brussels region", "flanders", "wallonia"],
     "United Kingdom": ["london", "londres", "manchester", "birmingham", "edinburgh", "glasgow", "leeds",
                        "bristol", "cambridge", "oxford", "reading", "belfast", "cardiff", "liverpool", "sheffield",
                        "newcastle", "nottingham", "milton keynes", "slough", "guildford", "canary wharf",
@@ -341,9 +357,17 @@ def _fold(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
 
 
+def _named_country(folded: str) -> str | None:
+    """Country named in a text (names of five letters or more: "peru" or "oman" may be part of something else)."""
+    for country, names in _COUNTRY_NAMES.items():
+        if any(len(n) > 4 and f" {n} " in folded for n in names):
+            return country
+    return next((c for n, c in _ELSEWHERE.items() if len(n) > 4 and f" {n} " in folded), None)
+
+
 def detect_country(location: str | None) -> str | None:
-    """Country of a posting from its location text ("Zürich, ZH" -> Switzerland); None if unknown
-    or not one of the countries above. Country names win over cities, cities over codes."""
+    """Country of a posting from its location text ("Zürich, ZH" -> Switzerland); None if unknown.
+    Country names win over cities, cities over codes."""
     if not location:
         return None
     parts = [_fold(x) for x in re.split(r"[,/|()]+", str(location)) if _fold(x)]
@@ -354,9 +378,9 @@ def detect_country(location: str | None) -> str | None:
         for country, names in _COUNTRY_NAMES.items():
             if part in names:
                 return country
-    for country, names in _COUNTRY_NAMES.items():
-        if any(len(n) > 4 and f" {n} " in folded for n in names):
-            return country
+    named = next((_ELSEWHERE[p] for p in reversed(parts) if p in _ELSEWHERE), None) or _named_country(folded)
+    if named:
+        return named
     if len(parts) > 1 and parts[-1] in _UNAMBIGUOUS_CODES:
         return _COUNTRY_CODES[parts[-1]]         # "Paris, Texas, US"
     for country, cities in _COUNTRY_CITIES.items():
@@ -466,10 +490,11 @@ def client_countries(settings: dict) -> list[str]:
 
 
 def job_country(row) -> str | None:
-    """The posting's country: from its location text, else the country it was searched in."""
+    """The posting's country: from its location text, else the country it was searched in, else its title."""
     keys = row.keys() if hasattr(row, "keys") else []
     found = detect_country(row["location"] if "location" in keys else None)
-    return found or (row["country"] if "country" in keys else None) or None
+    found = found or (row["country"] if "country" in keys else None)
+    return found or (_named_country(f" {_fold(row['title'])} ") if "title" in keys else None)
 
 
 def _company_rank(row, index, settings) -> tuple[int, str]:
@@ -772,7 +797,7 @@ def compute_priority(conn=None, cfg: dict | None = None) -> int:
     countries = client_countries(settings)
     order = priority_order(settings)
     rows = conn.execute(
-        "SELECT url, company, site, strategy, salary, location, country, fit_score, application_url FROM jobs "
+        "SELECT url, title, company, site, strategy, salary, location, country, fit_score, application_url FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()

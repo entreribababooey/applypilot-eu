@@ -483,7 +483,8 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
         places = _places(info)
         hits = [c for c in (detect_country(x) for x in places.split("|")) if c]
         country = next((c for c in countries if c in hits), hits[0] if hits else None)
-        if countries and country and country not in countries:
+        told = info.get("country")
+        if countries and country not in countries and (country or told):      # also a country we have no name for
             continue
         named = [str(x) for x in [info.get("location"), *(info.get("additionalLocations") or [])] if x]
         place = next((x for x in named if country and detect_country(x) == country),

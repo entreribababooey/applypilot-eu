@@ -120,8 +120,22 @@ opened.clear()
 assert ce.set_link("https://ch.linkedin.com/jobs/view/growth-director-at-novartis-4491700004", "https://www.novartis.test/job/4", conn=conn) == 1
 out = ce.export(6, conn=conn, open_page=fake_open, scorer=fake_scorer, careers=no_site)
 assert opened == [] and [i["company"] for i in out["ready"]] == ["Roche", "Novartis", "Aer Lingus"], (opened, out["ready"])
+assert out["dropped"] == []
 assert {i["company"]: i["new"] for i in out["ready"]} == {"Roche": False, "Novartis": True, "Aer Lingus": False}
 assert [i["link"] for i in out["ready"] if i["company"] == "Novartis"] == ["https://www.novartis.test/job/4"]
+
+# ── countries: Japan is out, an unknown country is for the operator to look at ──
+add("https://careers.astrazeneca.test/1", "\u3010Alexion Japan\u3011Omnichannel Lead", "AstraZeneca", "Tamachi")
+add("https://careers.astrazeneca.test/2", "Omnichannel Director", "AstraZeneca", "Building 7")
+add("https://careers.astrazeneca.test/3", "CRM Director", "AstraZeneca", "Building 7, Osaka")
+out = ce.export(conn=conn, open_page=lambda url, title: page(f"{title} Apply", url=url), scorer=lambda: None, careers=no_site)
+assert "AstraZeneca" not in [i["company"] for i in out["ready"]], out["ready"]
+assert [(i["title"], i["note"]) for i in out["check"]] == [("Omnichannel Director", "链接有效，但看不出在哪个国家，请看一眼")], out["check"]
+from applypilot.client import detect_country as where  # noqa: E402
+assert [where(x) for x in ("Japan - Tokyo", "Korea, Republic of", "Lima, Peru", "Hong Kong SAR", "Atlanta, Georgia")] == \
+    ["Japan", "South Korea", "Peru", "Hong Kong", "Georgia"]
+assert [where(x) for x in ("Rotkreuz", "Aalst", "Paris", "Dublin 2", "Building 7", "London, UK")] == \
+    ["Switzerland", "Belgium", "France", "Ireland", None, "United Kingdom"]
 assert ce.export(6, new_only=True, conn=conn, open_page=fake_open, careers=no_site)["ready"] == []
 assert ce.set_link(LI + "4491700002", closed=True, conn=conn) == 1
 assert "Aer Lingus" not in [i["company"] for i in ce.export(6, conn=conn, open_page=fake_open, careers=no_site)["ready"]]
