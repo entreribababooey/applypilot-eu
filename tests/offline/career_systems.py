@@ -60,6 +60,13 @@ for other in ("https://career4.successfactors.com/career?x=1", "https://x.test/e
 assert systems._sf_place("Vevey, VD, CH, 1800") == "Vevey, VD, Switzerland" and systems._sf_place("Gurgaon, IN") == "Gurgaon, IN"
 assert systems.country_of("Paris, Texas, United States") not in ("France", None) and systems.country_of("Whippany,New Jersey,Canada") == "Canada"
 
+# robots.txt: the longest rule counts, whatever the order
+rules, delay = systems.robots_rules("User-agent: Bad\nDisallow: /\n\nUser-agent: *\nDisallow: /\nAllow: /careers\nAllow: /api/pcsx\n"
+                                    "Disallow: /*.pdf$\nCrawl-delay: 5 # s\n\nUser-agent: Other\nAllow: /")
+assert delay == 5 and [systems.robots_allow(rules, p) for p in ("/api/pcsx/search?q=1", "/careers", "/api/x", "/careers/a.pdf", "/")] == \
+    [True, True, False, True, False]
+assert systems.robots_allow([], "/x") and not systems.robots_allow([(False, "/search/")], "/search/?q=x")
+
 # ── invented sites ──
 LONG = "<p>" + "Lead the marketing team in Europe. " * 40 + "</p>"
 calls = []
@@ -139,6 +146,8 @@ def fake_urlopen(req, timeout=30):
     host = urlparse(url).hostname
     calls.append((Clock.now, host, url, body))
     if url.endswith("/robots.txt"):
+        if host == "nestle.test" and len([c for c in calls if c[1] == host]) == 1:
+            raise TimeoutError("The read operation timed out")                          # asked again, nothing is lost
         if host in robots:
             return io.BytesIO(robots[host].encode())
         raise bad(url, 404)
@@ -174,6 +183,7 @@ Dell Technologies,oracle,https://dell.test/hcmUI/CandidateExperience/en/sites/CX
 """, encoding="utf-8")
 robots["heineken.test"] = "User-agent: *\nDisallow: /search"
 robots["nestle.test"] = "User-agent: *\nDisallow: /talentcommunity/"
+robots["bayer.test"] = "User-agent: *\nDisallow: /\nAllow: /careers\nAllow: /api/pcsx\nCrawl-delay: 4"
 real_sites = careers.Sites
 careers.Sites = lambda c, i: real_sites(c, i, seeds=seeds, others=table)
 
@@ -215,7 +225,11 @@ terms = careers.title_terms(["Global Marketing Director"])
 site = sites.others["Allianz"][0]
 known = {"https://x.wd3.myworkdayjobs.com/en-US/Ext/job/Basel/P1"}
 assert careers.search_other(sites, site, ["marketing"], terms, client_settings(), known) == ([], True)
-assert site not in sites.not_on_workday() and sites.others["Nestlé"][0] in sites.not_on_workday()   # Workday first, once
+sites._add("Allianz", "https://allianz.wd3.myworkdayjobs.com/Ext/job/Basel/P1")
+assert site in sites.not_on_workday() and not sites.on_workday()                                    # searched once, not on Workday
+sites.note(site, False, "HTTP 403")
+assert {s["name"] for s in sites.on_workday()} == {"Allianz"}                                       # Workday when the other fails
+sites.note(site, True)
 
 sites._add("Dell", "https://dell.wd1.myworkdayjobs.com/External/job/Dublin/Old_R1")                    # an old link
 sites._add("Dell", "https://dell.test/hcmUI/CandidateExperience/en/sites/Students/job/5")
@@ -234,5 +248,5 @@ assert find(sites, "ABB", "Head of Growth", "Zurich")["status"] == "unknown"    
 
 # ── the list that comes with the tool: every address is readable and every employer is on the client's list ──
 shipped = real_sites(conn, sites.index)
-assert sum(len(v) for v in shipped.others.values()) >= 28 and all(s["name"] == n for n, ss in shipped.others.items() for s in ss)
+assert sum(len(v) for v in shipped.others.values()) >= 35 and all(s["name"] == n for n, ss in shipped.others.items() for s in ss)
 print("career systems OK")

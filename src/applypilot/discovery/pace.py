@@ -1,6 +1,7 @@
 """One request at a time, slower after each "too many requests"."""
 
 import logging
+import socket
 import time
 import urllib.error
 
@@ -14,14 +15,16 @@ class SlowDown(Exception):
 class Pace:
     """The rhythm of the requests to one site, or to several sites that share servers."""
 
-    def __init__(self, base: float = 5.0, slowest: float = 12.0, waits: tuple = (30, 60)) -> None:
+    def __init__(self, base: float = 5.0, slowest: float = 12.0, waits: tuple = (30, 60), name: str = "") -> None:
+        self.name = name
         self.base, self.slowest = base, slowest     # seconds between two requests
         self.waits = waits                          # after a refusal; then the site is given up for now
         self.gap, self._next = base, 0.0
         self.refused_in_a_row = 0                   # sites given up one after the other
 
     def call(self, fn, *args, **kw):
-        for wait in (*self.waits, None):
+        waits, silent = [*self.waits, None], 0
+        while True:
             left = self._next - time.time()
             if left > 0:
                 time.sleep(left)
@@ -31,14 +34,22 @@ class Pace:
             except urllib.error.HTTPError as e:
                 if e.code != 429:
                     raise
+                wait = waits.pop(0)
+                asked = str((e.headers or {}).get("Retry-After") or "")
+                asked = int(asked) if asked.isdigit() else 0
                 self.gap = min(self.gap * 1.5, self.slowest)
-                if wait is None:
+                if wait is None or asked > 300:
                     self.refused_in_a_row += 1
                     raise SlowDown("too many requests") from e
-                asked = str((e.headers or {}).get("Retry-After") or "")
-                wait = min(max(int(asked) if asked.isdigit() else 0, wait), 300)
-                log.info("Too many requests: waiting %d s, then one request every %.1f s", wait, self.gap)
+                wait = max(asked, wait)
+                log.info("%sToo many requests: waiting %d s, then one request every %.1f s",
+                         f"{self.name}: " if self.name else "", wait, self.gap)
                 self._next = time.time() + wait
+            except (TimeoutError, ConnectionError, urllib.error.URLError) as e:
+                silent += 1
+                if silent > 2 or isinstance(getattr(e, "reason", None), socket.gaierror):
+                    raise                           # three times no answer, or no such address
+                self._next = time.time() + 10
             else:
                 self.refused_in_a_row = 0
                 self.gap = max(self.gap * 0.97, self.base)
@@ -46,5 +57,5 @@ class Pace:
 
     @property
     def blocked(self) -> bool:
-        """Several sites in a row refused: it is the connection that is limited, not one site."""
-        return self.refused_in_a_row >= 3
+        """Two sites in a row refused: it is the connection that is limited, not one site."""
+        return self.refused_in_a_row >= 2

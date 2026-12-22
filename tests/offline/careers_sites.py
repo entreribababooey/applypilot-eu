@@ -159,9 +159,9 @@ r = rows["Brand Marketing Director"]
 assert r["location"] == "Kaiseraugst, Switzerland" and r["country"] == "Switzerland" and r["detail_scraped_at"], r
 assert r["application_url"] == BASE + "/job/Basel/Brand-Marketing-Director_3" and r["fit_score"] is None
 texts = [b["searchText"] for u, b in requests if b and "roche.wd3" in u]
-assert texts == ["marketing", "omnichannel"], texts                                   # few and wide searches
+assert texts == ["marketing"], texts                      # few searches: one that was read to its end is enough
 filters = [b["appliedFacets"] for u, b in requests if b and "roche.wd3" in u]
-assert filters == [{}, {"locationCountry": ["ch1"]}], filters                         # then only the client's countries
+assert filters == [{}], filters                          # one answer held everything: no second request
 state = json.loads((folder / "careers_sites.json").read_text(encoding="utf-8"))
 assert state["https://barclays.wd3.myworkdayjobs.com/external_career_site_barclays"]["ok"] is False      # wrong address: left out
 assert state["https://roche.wd3.myworkdayjobs.com/roche-ext"]["ok"] is True
@@ -222,8 +222,7 @@ def limited_urlopen(req, timeout=30):
 
 def run(**refusing):
     hits.clear()
-    careers.PACE = careers.Pace()
-    careers.PACE.gap = refusing.get("gap", careers.PACE.gap)
+    careers.PACES.clear()
     always.clear()
     always.update(refusing.get("hosts", ()))
     busy_until["n"] = refusing.get("first", 0)
@@ -244,13 +243,15 @@ state_file = folder / "careers_sites.json"
 state_file.unlink()
 got = run(first=1)                                                                  # refused once: waits, loses nothing
 assert (got["new"], got["left"]) == (6, 0), got
-assert hits[1][0] - hits[0][0] >= 30 and hits[1][1] == hits[0][1]
-assert min(b[0] - a[0] for a, b in zip(hits, hits[1:])) >= careers.Pace().base - 1e-6  # never two at once
+assert hits[1][0] - hits[0][0] >= 60 and hits[1][1] == hits[0][1]
+assert min(b[0] - a[0] for a, b in zip(hits, hits[1:])) >= 10 - 1e-6                 # never two at once
 assert run()["new"] == 0 and not hits                                               # a second run repeats nothing
-run(gap=9.0)
-careers.PACE = careers.Pace()
-careers.Sites(conn, index)
-assert careers.PACE.gap == 9.0                                                      # the next run starts at the last speed
+one = careers.Sites(conn, index)
+careers.pace_for(one, {"base_url": "https://s1.wd3.myworkdayjobs.com"}).gap = 33.0
+one.save()
+careers.PACES.clear()
+assert careers.pace_for(one, {"base_url": "https://s1.wd3.myworkdayjobs.com"}).gap == 33.0   # the next run starts at the last speed
+assert careers.pace_for(one, {"base_url": "https://s1.wd5.myworkdayjobs.com"}).gap == 10.0   # each data centre has its own
 state_file.unlink()
 
 got = run(hosts=["s0"])                                                             # one site always refuses: the others are searched
@@ -260,9 +261,21 @@ assert run()["left"] == 0 and {h for _, h in hits} == {"s0"}                    
 
 state_file.unlink()
 got = run(hosts=["*"])                                                              # everything refuses: stop early
-assert got["left"] == 6 and len(hits) == 9, (got, len(hits))
+assert got["left"] == 6 and len(hits) == 6, (got, len(hits))
+assert run()["left"] == 6 and not hits                                              # and leave them alone for some hours
 index = build_company_index(client_companies(client_settings()))
 one = careers.Sites(conn, index)
 hits.clear()
 assert careers.find_role(one, "UBS", "Head of Marketing", "Zurich")["status"] == "unknown" and not hits    # boards are asked instead
+
+# one data centre refuses everything: the other one is searched to its end
+state_file.unlink()
+conn.execute("DELETE FROM jobs")
+conn.commit()
+seeds.write_text("company,url\n" + "".join(f"{n},https://s{i}.wd{3 if i < 3 else 5}.myworkdayjobs.com/Careers\n"
+                                           for i, n in enumerate(names)), encoding="utf-8")
+got = run(hosts=["s3", "s4", "s5"])
+assert (got["new"], got["left"]) == (3, 3) and "s5" not in {h for _, h in hits}, got
+hits.clear()
+assert run()["left"] == 3 and not hits
 print("career sites OK")

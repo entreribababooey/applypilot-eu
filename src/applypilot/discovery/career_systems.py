@@ -15,7 +15,6 @@ import logging
 import re
 import urllib.error
 import urllib.request
-import urllib.robotparser
 from html import unescape
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlparse
 
@@ -36,7 +35,7 @@ _AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
 _ISO = {"Switzerland": "CH", "Ireland": "IE", "Iceland": "IS", "Luxembourg": "LU", "Monaco": "MC", "Belgium": "BE",
         "United Kingdom": "GB", "France": "FR", "Canada": "CA"}
 _paces: dict[str, Pace] = {}
-_robots: dict[str, urllib.robotparser.RobotFileParser] = {}
+_robots: dict[str, list[tuple[bool, str]]] = {}
 
 
 class NotAllowed(Exception):
@@ -83,23 +82,57 @@ def _read(url: str, body: dict | None = None) -> str:
     req.add_header("User-Agent", _AGENT)
     if body is not None:
         req.add_header("Content-Type", "application/json")
-    with workday._urlopen(req, timeout=30) as resp:
+    with workday._urlopen(req, timeout=60) as resp:
         return resp.read().decode("utf-8", "replace")
+
+
+def robots_rules(text: str) -> tuple[list[tuple[bool, str]], float]:
+    """(allowed?, path) rules for every program ("User-agent: *"), and the wait asked between two requests."""
+    rules, delay, agents, in_rules = [], 0.0, [], False
+    for line in text.splitlines():
+        key, _, value = line.split("#")[0].partition(":")
+        key, value = key.strip().lower(), value.strip()
+        if key == "user-agent":
+            agents = [value] if in_rules else [*agents, value]
+            in_rules = False
+        elif key in ("allow", "disallow", "crawl-delay"):
+            in_rules = True
+            if "*" not in agents:
+                continue
+            if key == "crawl-delay":
+                delay = float(value) if re.fullmatch(r"\d+(\.\d+)?", value) else delay
+            elif value:
+                rules.append((key == "allow", value))
+    return rules, delay
+
+
+def robots_allow(rules: list[tuple[bool, str]], path: str) -> bool:
+    """The longest rule that fits counts (RFC 9309), so "Disallow: /" with "Allow: /careers" opens /careers.
+    Python's own reader took the first one that fits until recently."""
+    best = (-1, True)
+    for allow, rule in rules:
+        end = rule.endswith("$")
+        pattern = ".*".join(re.escape(x) for x in rule.rstrip("$").split("*")) + ("$" if end else "")
+        if re.match(pattern, path):
+            best = max(best, (len(rule), allow))
+    return best[1]
 
 
 def _check_robots(site: dict, path: str) -> None:
     base = site["base_url"]
     if base not in _robots:
-        rules = urllib.robotparser.RobotFileParser()
         try:
-            rules.parse(_read(base + "/robots.txt").splitlines())
+            rules, delay = robots_rules(_read(base + "/robots.txt"))
         except urllib.error.HTTPError as e:
             if e.code == 429 or e.code >= 500:
                 raise
-            rules.parse([])                         # no robots.txt: nothing is closed
+            rules, delay = [], 0.0                  # no robots.txt: nothing is closed
         _robots[base] = rules
-    if not _robots[base].can_fetch("*", base + path):
-        raise NotAllowed(f"robots.txt closes {path}")
+        pace = _paces[base]
+        pace.base = min(max(pace.base, delay), 30.0)
+        pace.gap = max(pace.gap, pace.base)
+    if not robots_allow(_robots[base], path):
+        raise NotAllowed(f"robots.txt closes {path.split('?')[0]}")
 
 
 def _ask(site: dict, path: str, body: dict | None = None) -> str:
@@ -143,6 +176,7 @@ def _phenom_list(site: dict, text: str, countries: list[str], keep, pages: int) 
 
     picked: dict = {}
     jobs, total, data = ask(0, picked)
+    site["hits"] = total
     if countries and total > len(jobs):
         values = next((a.get("value") for a in data.get("aggregations") or []
                        if isinstance(a, dict) and a.get("field") == "country"), None)

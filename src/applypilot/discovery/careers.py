@@ -16,8 +16,10 @@ import csv
 import hashlib
 import json
 import logging
+import queue
 import re
 import sqlite3
+import threading
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +42,7 @@ SITES_CSV = Path(__file__).resolve().parent.parent / "data" / "workday_sites.csv
 OTHERS_CSV = SITES_CSV.with_name("career_sites.csv")
 RETRY_BAD_AFTER_DAYS = 14
 RESULTS_PER_SEARCH = 20
+REST_HOURS = 3                  # a Workday data centre that kept refusing is left alone that long
 PAGES_PER_SEARCH = 4            # the next page is read only while titles still fit
 SEARCH_AGAIN_HOURS = 12         # a run that was cut short goes on with the employers it had not reached
 _LOCALE = re.compile(r"^[a-z]{2}-[A-Za-z]{2}$")
@@ -117,7 +120,6 @@ class Sites:
             with open(others, encoding="utf-8") as fh:
                 for r in csv.DictReader(fh):
                     self._add_other(self.name(r["company"]), systems.parse_site(r["url"], r["system"]), listed=True)
-        PACE.gap = max(PACE.gap, self.last_gap())       # start at the speed the last run ended with
 
     def name(self, company: str | None) -> str | None:
         m = match_company(company, self.index)
@@ -148,18 +150,23 @@ class Sites:
             same.update(site)
 
     def not_on_workday(self) -> list[dict]:
-        """The other systems' sites, except those that only show what the employer has on Workday.
-        Oracle replaces Workday instead: an employer with both has moved, and old links still name Workday."""
-        return [s for name, ss in self.others.items() for s in ss if self.usable(s) and
-                (s["kind"] == systems.ORACLE or not any(self.usable(w) for w in self.workday.get(name, [])))]
+        return [s for ss in self.others.values() for s in ss if self.usable(s)]
+
+    def on_workday(self) -> list[dict]:
+        """Only employers without another site that has answered: Workday answers few requests, and the other site
+        shows the same postings (Phenom) or has replaced it (Oracle)."""
+        answered = {name for name, ss in self.others.items() if any((self._state.get(_key(s)) or {}).get("ok") for s in ss)}
+        return [w for name, ws in self.workday.items() for w in ws if name not in answered and self.usable(w)]
 
     def usable(self, site: dict) -> bool:
         s = self._state.get(_key(site))
+        if s and site.get("kind") and not s.get("why"):
+            return True                             # noted by the version that misread robots.txt: ask again
         return not (s and not s["ok"] and
                     datetime.now(timezone.utc) - datetime.fromisoformat(s["at"]) < timedelta(days=RETRY_BAD_AFTER_DAYS))
 
-    def note(self, site: dict, ok: bool) -> None:
-        self._state[_key(site)] = {**self._state.get(_key(site), {}), "ok": ok, "company": site["name"],
+    def note(self, site: dict, ok: bool, why: str = "") -> None:
+        self._state[_key(site)] = {**self._state.get(_key(site), {}), "ok": ok, "company": site["name"], "why": why,
                                    "at": datetime.now(timezone.utc).isoformat()}
 
     def done(self, site: dict, sign: str) -> bool:
@@ -172,32 +179,54 @@ class Sites:
                                             "at": datetime.now(timezone.utc).isoformat()}).update(
             sign=sign, searched=datetime.now(timezone.utc).isoformat())
 
-    def last_gap(self) -> float:
-        """Seconds between two requests at the end of the last run, when that was today."""
-        s = self._state.get("_pace") or {}
-        recent = s and datetime.now(timezone.utc) - datetime.fromisoformat(s["at"]) < timedelta(hours=24)
-        return float(s["gap"]) if recent else 0.0
+    def recent(self, note: str, centre: str, hours: float) -> dict:
+        """What was noted about a Workday data centre, unless it is older than that."""
+        s = (self._state.get(note) or {}).get(centre)
+        ok = isinstance(s, dict) and datetime.now(timezone.utc) - datetime.fromisoformat(s["at"]) < timedelta(hours=hours)
+        return s if ok else {}
+
+    def resting(self, site: dict) -> bool:
+        return bool(self.recent("_rest", centre(site), REST_HOURS))
+
+    def rest(self, name: str) -> None:
+        self._state["_rest"] = {**(self._state.get("_rest") or {}), name: {"at": datetime.now(timezone.utc).isoformat()}}
 
     def save(self) -> None:
-        self._state["_pace"] = {"gap": round(PACE.gap, 1), "at": datetime.now(timezone.utc).isoformat()}
-        self._state_path.write_text(json.dumps(self._state, indent=1, ensure_ascii=False), encoding="utf-8")
+        now = datetime.now(timezone.utc).isoformat()
+        old = {k: v for k, v in (self._state.get("_pace") or {}).items() if isinstance(v, dict)}
+        self._state["_pace"] = {**old, **{c: {"gap": round(p.gap, 1), "at": now} for c, p in list(PACES.items())}}
+        self._state_path.write_text(json.dumps(dict(self._state), indent=1, ensure_ascii=False), encoding="utf-8")
 
 
 # ── Workday ──────────────────────────────────────────────────────────────────
 
-PACE = Pace()            # for all Workday sites together: they share servers
+PACES: dict[str, Pace] = {}      # one per data centre: Workday counts the requests of all its sites there together
+
+
+def centre(site: dict) -> str:
+    """The Workday data centre ("wd3") in the site's address."""
+    m = re.search(r"\b(wd\d+)\.myworkday", site["base_url"])
+    return m.group(1) if m else site["base_url"]
+
+
+def pace_for(sites: Sites, site: dict) -> Pace:
+    c = centre(site)
+    if c not in PACES:
+        PACES[c] = Pace(base=10.0, slowest=60.0, waits=(60, 120), name=f"Workday {c}")
+        PACES[c].gap = max(PACES[c].gap, sites.recent("_pace", c, 24).get("gap") or 0)     # the speed of the last run
+    return PACES[c]
 
 
 def _search(sites: Sites, site: dict, text: str, facets: dict | None = None, offset: int = 0) -> dict | None:
     """One search on a Workday site; None when the site does not answer. Wrong addresses are remembered."""
     try:
-        data = PACE.call(workday.workday_search, site, text, limit=RESULTS_PER_SEARCH, offset=offset, facets=facets)
+        data = pace_for(sites, site).call(workday.workday_search, site, text, limit=RESULTS_PER_SEARCH, offset=offset, facets=facets)
     except SlowDown:
         sites.refused.add(_key(site))
         raise
     except urllib.error.HTTPError as e:
         if e.code in (400, 404, 410, 422) and not facets:
-            sites.note(site, False)
+            sites.note(site, False, f"HTTP {e.code}")
             log.info("%s: no career site at %s (HTTP %s)", site["name"], _key(site), e.code)
         else:
             log.warning("%s: career site refused the search (HTTP %s)", site["name"], e.code)
@@ -209,8 +238,8 @@ def _search(sites: Sites, site: dict, text: str, facets: dict | None = None, off
     return data
 
 
-def _detail(site: dict, path: str) -> dict:
-    return PACE.call(workday.workday_detail, site, path).get("jobPostingInfo") or {}
+def _detail(sites: Sites, site: dict, path: str) -> dict:
+    return pace_for(sites, site).call(workday.workday_detail, site, path).get("jobPostingInfo") or {}
 
 
 def public_url(site: dict, path: str, info: dict | None = None) -> str:
@@ -246,16 +275,16 @@ def _read_other(sites: Sites, site: dict, ask):
         log.warning("%s: refuses for now, too many requests", where)
         return None
     except systems.NotAllowed as e:
-        sites.note(site, False)
+        sites.note(site, False, str(e))
         log.info("%s: left out, %s", where, e)
         return None
     except systems.Unreadable as e:
-        sites.note(site, False)
+        sites.note(site, False, str(e))
         log.info("%s: not readable: %s", where, e)
         return None
     except urllib.error.HTTPError as e:
         if e.code in (400, 401, 403, 404, 405, 410, 422):
-            sites.note(site, False)
+            sites.note(site, False, f"HTTP {e.code}")
         log.info("%s: does not answer programs (HTTP %s)", where, e.code)
         return None
     except Exception as e:
@@ -273,8 +302,18 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
     name = sites.name(company)
     answered = False
     want = title_key(title)
-    for site in sites.workday.get(name, []) if name else []:
-        if not sites.usable(site) or PACE.blocked or _key(site) in sites.refused:
+    for site in sites.others.get(name, []) if name else []:
+        if not sites.usable(site) or _key(site) in sites.refused:
+            continue
+        rows = _read_other(sites, site, lambda: systems.listing(site, title, [], pages=1))  # noqa: B023
+        if rows is None:
+            continue
+        answered = True
+        for r in rows:
+            if title_key(r["title"]) == want and _same_place(location, " | ".join(r["places"])):
+                return {"status": "candidate", "links": (r.get("links") or [r["url"]])[:2]}
+    for site in sites.workday.get(name, []) if name and not answered else []:   # the few requests of Workday last
+        if not sites.usable(site) or sites.resting(site) or pace_for(sites, site).blocked or _key(site) in sites.refused:
             continue                                      # the job boards are asked instead
         try:
             data = _search(sites, site, title)
@@ -288,7 +327,7 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
             if title_key(p.get("title")) != want or not p.get("externalPath"):
                 continue
             try:
-                info = _detail(site, p["externalPath"])
+                info = _detail(sites, site, p["externalPath"])
             except Exception as e:
                 log.warning("%s: posting not read: %s", name, e)
                 answered = False                          # it is listed, so never report it as absent
@@ -297,16 +336,6 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
                 continue
             return {"status": "live", "link": public_url(site, p["externalPath"], info),
                     "text": workday.strip_html(info.get("jobDescription") or "")}
-    for site in sites.others.get(name, []) if name else []:
-        if not sites.usable(site) or _key(site) in sites.refused:
-            continue
-        rows = _read_other(sites, site, lambda: systems.listing(site, title, [], pages=1))  # noqa: B023
-        if rows is None:
-            continue
-        answered = True
-        for r in rows:
-            if title_key(r["title"]) == want and _same_place(location, " | ".join(r["places"])):
-                return {"status": "candidate", "links": (r.get("links") or [r["url"]])[:2]}
     if checker is not None and not answered:
         for page in (sites.pages.get(name) or [])[:2] if name else []:
             got = checker.search(page.replace("{q}", quote_plus(title)), title)
@@ -399,9 +428,11 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
     countries = client_countries(settings)
     found: dict[str, dict] = {}
     facets: dict | None = None
-    complete = True
+    complete, all_read, site["read"] = True, False, 0
     for i, q in enumerate(queries):
         pause.wait_if_paused("discover")
+        if q == "omnichannel" and all_read:           # every posting that speaks of marketing was read: no need
+            continue
         data, by_country = _search(sites, site, q, facets), bool(facets)
         if data and i == 0 and countries:
             facets = country_facets(data, countries)
@@ -417,6 +448,7 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
                 complete = False
                 break
             fits = 0
+            site["read"] += len(data.get("jobPostings") or [])
             for p in data.get("jobPostings") or []:
                 path, title = p.get("externalPath"), p.get("title") or ""
                 if not path or not in_field(title, terms):
@@ -427,6 +459,7 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
                         (countries and not by_country and place and place not in countries):
                     continue
                 found[path] = p
+            all_read = q == "marketing" and total <= (page + 1) * RESULTS_PER_SEARCH
             if not fits or total <= (page + 1) * RESULTS_PER_SEARCH:
                 break
         if not complete:
@@ -436,9 +469,11 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
         if any(path in k and k.startswith(site["base_url"]) for k in known):       # with or without /en-US/
             continue
         try:
-            info = _detail(site, path)
+            info = _detail(sites, site, path)
         except SlowDown:
-            raise
+            sites.refused.add(_key(site))             # keep what was read; the rest another time
+            complete = False
+            break
         except Exception as e:
             log.warning("%s: posting not read: %s", site["name"], e)
             complete = False
@@ -466,11 +501,17 @@ def search_other(sites: Sites, site: dict, queries: list[str], terms: set[str], 
     """search_employer for a site that is not on Workday."""
     countries = client_countries(settings)
     found: dict[str, dict] = {}
-    for q in queries:
+    site["read"] = 0
+    for n, q in enumerate(queries):
         pause.wait_if_paused("discover")
         rows = _read_other(sites, site, lambda: systems.listing(site, q, countries, lambda t: in_field(t, terms)))  # noqa: B023
         if rows is None:
             return [], False
+        if n == 0 and site.get("hits") == 0:          # a large employer without one posting: the wrong address
+            sites.note(site, False, "finds nothing")
+            log.info("%s (%s): left out, its search finds nothing at all", site["name"], systems.LABELS[site["kind"]])
+            return [], False
+        site["read"] += len(rows)
         for r in rows:
             if in_field(r["title"], terms) and not excluded_title(r["title"], settings):
                 found.setdefault(r["ref"], r)
@@ -532,14 +573,11 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
     def wanted(site: dict) -> bool:
         return sites.usable(site) and not (excludes_agencies(settings) and is_agency(site["name"], settings.get("agencies")))
 
-    every = [s for ss in sites.workday.values() for s in ss if wanted(s)]
     others = [s for s in sites.not_on_workday() if wanted(s)]
     # the same searches done a few hours ago are not repeated: a second run continues the first
     signed = [searches, sorted(terms - set(_LATER_TERMS)), client_countries(settings)]
     sign = hashlib.sha1(json.dumps(signed).encode()).hexdigest()[:12]
-    todo = [s for s in every if not sites.done(s, sign)]
-    others_todo = [s for s in others if not sites.done(s, sign)]
-    stats = {"sites": len(every) + len(others), "found": 0, "new": 0, "bad": 0, "left": 0}
+    stats = {"sites": 0, "found": 0, "new": 0, "bad": 0, "left": 0}
     if not searches:
         return stats
     typed = site_searches(searches)
@@ -547,53 +585,92 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
     def finish(site: dict, jobs: list[dict], complete: bool, to_go: int) -> None:
         nonlocal known
         new = store(conn, jobs)
-        known |= {j["url"] for j in jobs}
+        known = known | {j["url"] for j in jobs}      # a new set: the threads may be reading the old one
         stats["found"] += len(jobs)
         stats["new"] += new
         if jobs or complete:
-            log.info("%s: %s (%d to go)", site["name"], f"{new} new matching postings" if new else "nothing new", to_go)
+            log.info("%s: %s, %d titles read (%d to go)", site["name"], f"{new} new matching postings" if new else
+                     "nothing new", site.get("read") or 0, to_go)
         if complete:
             sites.mark(site, sign)
         sites.save()
 
-    if others_todo:
-        log.info("Career sites not on Workday: %d employers to search%s", len(others_todo),
-                 f" ({len(others) - len(others_todo)} done in the last {SEARCH_AGAIN_HOURS} hours)"
-                 if len(others_todo) < len(others) else "")
-    for i, site in enumerate(others_todo, 1):
+    def ago(todo: list, all_: list) -> str:
+        return f" ({len(all_) - len(todo)} done in the last {SEARCH_AGAIN_HOURS} hours)" if len(todo) < len(all_) else ""
+
+    todo = [s for s in others if not sites.done(s, sign)]
+    if todo:
+        log.info("Career sites not on Workday: %d employers to search%s", len(todo), ago(todo, others))
+    for i, site in enumerate(todo, 1):
         try:
             jobs, complete = search_other(sites, site, typed, terms, settings, known)
         except Exception:
             log.exception("%s: career site search failed", site["name"])
             continue
-        finish(site, jobs, complete, len(others_todo) - i)
+        finish(site, jobs, complete, len(todo) - i)
         stats["left"] += not complete and sites.usable(site)
 
-    log.info("Career sites on Workday: %d employers to search%s, one request every %.1f s, at least %d minutes", len(todo),
-             f" ({len(every) - len(todo)} done in the last {SEARCH_AGAIN_HOURS} hours)" if len(todo) < len(every) else "",
-             PACE.gap, max(1, round(len(todo) * (len(typed) + 1) * PACE.gap / 60)))
-    queue, again = [(site, False) for site in todo], []
-    while queue:
-        site, second = queue.pop(0)
+    every = [s for s in sites.on_workday() if wanted(s)]
+    todo = [s for s in every if not sites.done(s, sign)]
+    lanes: dict[str, list[dict]] = {}
+    for site in todo:
+        lanes.setdefault(centre(site), []).append(site)
+    log.info("Career sites on Workday: %d employers to search%s", len(todo), ago(todo, every))
+    for name in [n for n, ss in lanes.items() if sites.resting(ss[0])]:
+        resting = lanes.pop(name)
+        stats["left"] += len(resting)
+        log.info("Workday %s: refused earlier, %d employers are left for a run in %d hours or later",
+                 name, len(resting), REST_HOURS)
+    answers: queue.Queue = queue.Queue()
+
+    def lane(name: str, waiting: list[dict]) -> None:
+        """One data centre: its employers one after the other, those that refused once more at the end."""
+        second, again = False, []
         try:
-            jobs, complete = search_employer(sites, site, typed, terms, settings, known)
-        except SlowDown:
-            again.append(site)
-            if PACE.blocked:
-                break
-            log.warning("%s: refuses for now%s", site["name"], "" if second else ", tried again at the end")
-        except Exception:
-            log.exception("%s: career site search failed", site["name"])
-        else:
-            finish(site, jobs, complete, len(queue) + len(again))
-        if not queue and again and not second:
-            queue, again = [(x, True) for x in again], []
-    stats["left"] += len(queue) + len(again)
+            while waiting:
+                site = waiting.pop(0)
+                try:
+                    jobs, complete = search_employer(sites, site, typed, terms, settings, known)
+                except SlowDown:
+                    jobs, complete = [], False
+                except Exception:
+                    log.exception("%s: career site search failed", site["name"])
+                    jobs, complete = [], False
+                sites.refused.discard(_key(site))
+                if not complete and sites.usable(site):
+                    again.append(site)
+                answers.put((site, jobs, complete))
+                if pace_for(sites, site).blocked:
+                    break
+                if not waiting and again and not second:
+                    waiting, again, second = again, [], True
+        finally:
+            answers.put((name, len(waiting) + len(again), pace_for(sites, lanes[name][0]).blocked))
+
+    left, running = sum(len(ss) for ss in lanes.values()), len(lanes)
+    if lanes:
+        log.info("Workday data centres are searched side by side, each at its own speed: %s",
+                 ", ".join(f"{n} ({len(ss)})" for n, ss in lanes.items()))
+    for name, waiting in lanes.items():
+        threading.Thread(target=lane, args=(name, list(waiting)), daemon=True).start()
+    while running:
+        who, jobs, complete = answers.get()
+        if isinstance(who, str):                       # this data centre is through: (name, employers left, refused?)
+            running -= 1
+            stats["left"] += jobs
+            if complete and jobs:
+                sites.rest(who)
+                log.warning("Workday %s keeps refusing: %d employers there are left for a run in %d hours or later",
+                            who, jobs, REST_HOURS)
+            continue
+        left -= complete
+        finish(who, jobs, complete, left)
+    stats["sites"] = len(every) + len(others)
     stats["bad"] = sum(1 for s in every + others if not sites.usable(s))
     sites.save()
     log.info("Career sites done: %d new postings; %d of %d addresses did not work and are left out from now on",
              stats["new"], stats["bad"], stats["sites"])
     if stats["left"]:
-        log.warning("%d employers refused or were not reached. Run the same command again in an hour or two: "
+        log.warning("%d employers refused or were not reached. Run the same command again in three hours or later: "
                     "it goes on with those and skips the ones already searched.", stats["left"])
     return stats
