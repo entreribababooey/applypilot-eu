@@ -159,8 +159,9 @@ r = rows["Brand Marketing Director"]
 assert r["location"] == "Kaiseraugst, Switzerland" and r["country"] == "Switzerland" and r["detail_scraped_at"], r
 assert r["application_url"] == BASE + "/job/Basel/Brand-Marketing-Director_3" and r["fit_score"] is None
 texts = [b["searchText"] for u, b in requests if b and "roche.wd3" in u]
-assert texts == ["Global Marketing Director", "Global Marketing Director", "Head of Growth",
-                 "Head of Omnichannel CRM Customer Engagement"], texts                # English searches only
+assert texts == ["marketing", "omnichannel"], texts                                   # few and wide searches
+filters = [b["appliedFacets"] for u, b in requests if b and "roche.wd3" in u]
+assert filters == [{}, {"locationCountry": ["ch1"]}], filters                         # then only the client's countries
 state = json.loads((folder / "careers_sites.json").read_text(encoding="utf-8"))
 assert state["https://barclays.wd3.myworkdayjobs.com/external_career_site_barclays"]["ok"] is False      # wrong address: left out
 assert state["https://roche.wd3.myworkdayjobs.com/roche-ext"]["ok"] is True
@@ -171,6 +172,34 @@ assert not any("barclays" in u or "roche.wd3" in u for u, _ in requests)        
 assert any("astrazeneca" in u for u, _ in requests)                                 # did not answer before: asked again
 assert careers.short_queries(["VP Marketing", "Global Marketing Director", "Head of Digital Marketing", "Head of Growth",
                               "Director Account Based Marketing"])[:-1] == ["VP Marketing", "Head of Digital Marketing", "Head of Growth"]
+assert careers.site_searches(["Head of Finance", "Head of Treasury"]) == ["Head of Finance", "Head of Treasury"]
+assert careers.site_searches(["VP Marketing", "Head of Growth", "Head of Pricing"]) == ["marketing", "omnichannel", "Head of Pricing"]
+
+# ── a big employer: filtered by country, page after page while titles fit ──
+asked = []
+
+
+def big_urlopen(req, timeout=30):
+    if not req.data:
+        n = int(req.full_url.rsplit("_", 1)[1])
+        return io.BytesIO(json.dumps({"jobPostingInfo": {"title": f"Marketing Director {n}", "location": "Basel", "country":
+                                      {"descriptor": "Switzerland"}, "jobDescription": LONG}}).encode())
+    b = json.loads(req.data)
+    asked.append((b["searchText"], b["offset"], bool(b["appliedFacets"])))
+    n, wide = b["offset"], b["searchText"] == "marketing"
+    title = "Marketing Director" if n < 40 else "Nurse"
+    posts = [{"title": f"{title} {k}", "externalPath": f"/job/Basel/M_{k}", "locationsText": "Basel"} for k in range(n, n + 20)]
+    return io.BytesIO(json.dumps({"total": (900 if wide else 0) if n == 0 else 0, "facets": FACETS,
+                                  "jobPostings": posts if wide else []}).encode())
+
+
+workday._urlopen = big_urlopen
+big = careers.Sites(conn, index, seeds=None)
+site = {"base_url": "https://big.wd3.myworkdayjobs.com", "tenant": "big", "site_id": "Careers", "name": "UBS"}
+jobs, complete = careers.search_employer(big, site, ["marketing", "omnichannel"], {"marketing"}, client_settings(), set())
+assert complete and len(jobs) == 40, len(jobs)
+assert asked == [("marketing", 0, False), ("marketing", 0, True), ("marketing", 20, True), ("marketing", 40, True),
+                 ("omnichannel", 0, True)], asked
 
 # ── "too many requests" ──
 ROLE = {"title": "Head of Marketing", "externalPath": "/job/Zurich/Head-of-Marketing_9", "locationsText": "Zurich"}
@@ -194,6 +223,7 @@ def limited_urlopen(req, timeout=30):
 def run(**refusing):
     hits.clear()
     careers.PACE = careers.Pace()
+    careers.PACE.gap = refusing.get("gap", careers.PACE.gap)
     always.clear()
     always.update(refusing.get("hosts", ()))
     busy_until["n"] = refusing.get("first", 0)
@@ -217,8 +247,12 @@ assert (got["new"], got["left"]) == (6, 0), got
 assert hits[1][0] - hits[0][0] >= 30 and hits[1][1] == hits[0][1]
 assert min(b[0] - a[0] for a, b in zip(hits, hits[1:])) >= careers.Pace.BASE - 1e-6  # never two at once
 assert run()["new"] == 0 and not hits                                               # a second run repeats nothing
-
+run(gap=9.0)
+careers.PACE = careers.Pace()
+careers.Sites(conn, index)
+assert careers.PACE.gap == 9.0                                                      # the next run starts at the last speed
 state_file.unlink()
+
 got = run(hosts=["s0"])                                                             # one site always refuses: the others are searched
 assert got["left"] == 1 and {h for _, h in hits} == {f"s{i}" for i in range(6)}, got
 assert hits[-1][1] == "s0"                                                          # and it is asked again at the end

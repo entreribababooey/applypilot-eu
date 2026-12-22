@@ -38,7 +38,7 @@ log = logging.getLogger(__name__)
 SITES_CSV = Path(__file__).resolve().parent.parent / "data" / "workday_sites.csv"
 RETRY_BAD_AFTER_DAYS = 14
 RESULTS_PER_SEARCH = 20
-PAGES_PER_SEARCH = 3            # the next page is read only while titles still fit
+PAGES_PER_SEARCH = 4            # the next page is read only while titles still fit
 SEARCH_AGAIN_HOURS = 12         # a run that was cut short goes on with the employers it had not reached
 _LOCALE = re.compile(r"^[a-z]{2}-[A-Za-z]{2}$")
 # Words of a search that say nothing about the field ("Global Marketing Director" -> marketing)
@@ -109,6 +109,7 @@ class Sites:
             with open(seeds, encoding="utf-8") as fh:
                 for r in csv.DictReader(fh):
                     self._add(r["company"], r["url"])
+        PACE.gap = max(PACE.gap, self.last_gap())       # start at the speed the last run ended with
 
     def name(self, company: str | None) -> str | None:
         m = match_company(company, self.index)
@@ -143,7 +144,14 @@ class Sites:
                                             "at": datetime.now(timezone.utc).isoformat()}).update(
             sign=sign, searched=datetime.now(timezone.utc).isoformat())
 
+    def last_gap(self) -> float:
+        """Seconds between two requests at the end of the last run, when that was today."""
+        s = self._state.get("_pace") or {}
+        recent = s and datetime.now(timezone.utc) - datetime.fromisoformat(s["at"]) < timedelta(hours=24)
+        return float(s["gap"]) if recent else 0.0
+
     def save(self) -> None:
+        self._state["_pace"] = {"gap": round(PACE.gap, 1), "at": datetime.now(timezone.utc).isoformat()}
         self._state_path.write_text(json.dumps(self._state, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
@@ -156,7 +164,7 @@ class SlowDown(Exception):
 class Pace:
     """One request at a time for all Workday sites: they share servers, so they are counted together."""
 
-    BASE, SLOWEST = 1.2, 6.0        # seconds between two requests
+    BASE, SLOWEST = 5.0, 12.0       # seconds between two requests (seen in use: 4 s is still refused at times)
     WAITS = (30, 60)                # after a refusal; then the site is given up for now
 
     def __init__(self) -> None:
@@ -293,6 +301,7 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
 _MARKETING_TERMS = ("omnichannel", "crm", "brand", "ecommerce", "e commerce", "loyalty", "campaign", "campaigns",
                     "customer engagement", "customer experience", "customer communications", "customer lifecycle",
                     "customer journey", "customer retention", "customer acquisition", "client engagement", "communications")
+_MARKETING_FIELDS = {"growth", "martech", "demand generation", "lead generation", "acquisition growth"}
 # Words that name the field only together ("demand planning" and "power generation" are other jobs)
 _PAIRS = ("demand generation", "lead generation")
 
@@ -332,6 +341,17 @@ def short_queries(queries: list[str]) -> list[str]:
     return out
 
 
+def site_searches(searches: list[str]) -> list[str]:
+    """What is typed on a career site. Sites allow few requests, and a posting for growth, martech, CRM or digital
+    marketing speaks of marketing in its text: one wide search, filtered by title, replaces the narrow ones."""
+    cores = [" ".join(w for w in _fold(q).split() if w not in _LEVEL_WORDS) for q in searches]
+    if "marketing" not in cores:
+        return searches
+    rest = [q for q, c in zip(searches, cores)
+            if "marketing" not in c.split() and c not in _MARKETING_FIELDS and "omnichannel" not in c.split()]
+    return ["marketing", "omnichannel", *rest]
+
+
 def country_facets(data: dict, countries: list[str]) -> dict | None:
     """Workday's own filter values for the client's countries, read from a search answer."""
     def walk(facets):
@@ -357,17 +377,17 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
     complete = True
     for i, q in enumerate(queries):
         pause.wait_if_paused("discover")
-        data = _search(sites, site, q, facets)
+        data, by_country = _search(sites, site, q, facets), bool(facets)
         if data and i == 0 and countries:
             facets = country_facets(data, countries)
             if facets is not None and not any(facets.values()):
                 break                                 # the employer has no opening in the client's countries
-            if facets:
-                data = _search(sites, site, q, facets)
+            if facets and (data.get("total") or 0) > RESULTS_PER_SEARCH:      # otherwise everything is here already
+                data, by_country = _search(sites, site, q, facets), True
         total = (data or {}).get("total") or 0        # only the first page tells the total
         for page in range(PAGES_PER_SEARCH):
             if page:
-                data = _search(sites, site, q, facets, offset=page * RESULTS_PER_SEARCH)
+                data = _search(sites, site, q, facets if by_country else None, offset=page * RESULTS_PER_SEARCH)
             if data is None:
                 complete = False
                 break
@@ -379,7 +399,7 @@ def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str
                 fits += 1
                 place = detect_country(p.get("locationsText"))
                 if path in found or excluded_title(title, settings) or \
-                        (countries and facets is None and place and place not in countries):
+                        (countries and not by_country and place and place not in countries):
                     continue
                 found[path] = p
             if not fits or total <= (page + 1) * RESULTS_PER_SEARCH:
@@ -452,14 +472,15 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
     stats = {"sites": len(every), "found": 0, "new": 0, "bad": 0, "left": 0}
     if not searches:
         return stats
-    log.info("Career sites: %d employers to search%s, about %d minutes", len(todo),
-             f" ({len(every) - len(todo)} done earlier today)" if len(todo) < len(every) else "",
-             max(1, round(len(todo) * (len(searches) + 2) * PACE.gap / 60)))
+    typed = site_searches(searches)
+    log.info("Career sites: %d employers to search%s, one request every %.1f s, at least %d minutes", len(todo),
+             f" ({len(every) - len(todo)} done in the last {SEARCH_AGAIN_HOURS} hours)" if len(todo) < len(every) else "",
+             PACE.gap, max(1, round(len(todo) * (len(typed) + 1) * PACE.gap / 60)))
     queue, again = [(site, False) for site in todo], []
     while queue:
         site, second = queue.pop(0)
         try:
-            jobs, complete = search_employer(sites, site, searches, terms, settings, known)
+            jobs, complete = search_employer(sites, site, typed, terms, settings, known)
         except SlowDown:
             again.append(site)
             if PACE.blocked:
