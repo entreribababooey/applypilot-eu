@@ -444,10 +444,11 @@ def _apply_url(job: dict) -> str:
 
 
 def _build_duplicate_check(job: dict) -> str:
-    """List already-applied postings with the same title so the agent can spot the same employer.
+    """List postings already applied to (or filled in and waiting for the user's review) with the
+    same title, so the agent can spot the same role at the same employer.
 
-    Boards often carry one role several times (per city or per country) and the
-    database has no employer column, so the agent decides from the page itself.
+    Boards often carry one role several times (per city or per country) and older rows have no
+    employer, so the agent decides from the page itself.
     """
     title = (job.get("title") or "").strip().lower()
     location = (job.get("location") or "").strip().lower()
@@ -457,25 +458,27 @@ def _build_duplicate_check(job: dict) -> str:
         from applypilot.database import get_connection
         # Same title (any location) OR same exact location (any title): boards repeat one role
         # per city and per language, so a German and an English posting of one job share a location.
-        rows = get_connection().execute(
-            "SELECT title, site, location, url, substr(coalesce(full_description, description, ''), 1, 160) "
-            "FROM jobs WHERE apply_status IN ('applied', 'in_progress') "
-            "AND url != ? AND (lower(trim(title)) = ? OR (? != '' AND lower(trim(location)) = ?)) "
-            "ORDER BY applied_at DESC LIMIT 8",
-            (job.get("url", ""), title, location, location),
-        ).fetchall()
+        from applypilot.apply.duplicates import title_key
+        key = title_key(title)
+        rows = [r for r in get_connection().execute(
+            "SELECT title, site, location, url, substr(coalesce(full_description, description, ''), 1, 160), company "
+            "FROM jobs WHERE apply_status IN ('applied', 'in_progress', 'ready_for_review') AND url != ? "
+            "ORDER BY applied_at DESC",
+            (job.get("url", ""),),
+        ).fetchall() if title_key(r[0]) == key or (location and (r[2] or "").strip().lower() == location)][:8]
     except Exception:
         return ""
     if not rows:
         return ""
     lines = [
-        f"- {r[0]} | board: {r[1]} | {r[2] or 'location unknown'} | {r[3]}\n"
+        f"- {r[0]} | employer: {r[5] or 'unknown'} | board: {r[1]} | {r[2] or 'location unknown'} | {r[3]}\n"
         f"    description starts: \"{' '.join(str(r[4] or '').split())}\""
         for r in rows
     ]
     return (
         "== DUPLICATE CHECK (right after the location check) ==\n"
-        "Applications were ALREADY SUBMITTED through these postings with the same title or the same location "
+        "Applications were ALREADY SUBMITTED (or filled in and waiting for the candidate to submit) through these "
+        "postings with the same title or the same location "
         "(a posting in another language counts as the same job):\n"
         + "\n".join(lines)
         + "\nThe 'board' column is only where the posting was found (linkedin/indeed), NOT the employer. Read the employer "

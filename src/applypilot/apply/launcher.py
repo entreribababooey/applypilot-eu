@@ -176,9 +176,11 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                 FROM jobs
                 WHERE (url = ? OR application_url = ? OR application_url LIKE ? OR url LIKE ?)
                   AND tailored_resume_path IS NOT NULL
-                  AND apply_status != 'in_progress'
+                  -- a job never tried has a NULL status, which "!= 'in_progress'" would reject
+                  AND (apply_status IS NULL OR apply_status NOT IN ('in_progress', 'applied'))
+                ORDER BY (url = ?) DESC, (application_url = ?) DESC
                 LIMIT 1
-            """, (target_url, target_url, like, like)).fetchone()
+            """, (target_url, target_url, like, like, target_url, target_url)).fetchone()
         else:
             blocked_sites, blocked_patterns = _load_blocked()
             # Build parameterized filters to avoid SQL injection
@@ -192,9 +194,9 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
             if blocked_patterns:
                 url_clauses = " ".join(f"AND url NOT LIKE ?" for _ in blocked_patterns)
                 params.extend(blocked_patterns)
-            row = conn.execute(f"""
+            rows = conn.execute(f"""
                 SELECT url, title, site, application_url, tailored_resume_path,
-                       fit_score, location, full_description, cover_letter_path
+                       fit_score, location, full_description, cover_letter_path, company
                 FROM jobs
                 WHERE tailored_resume_path IS NOT NULL
                   AND (apply_status IS NULL OR apply_status = 'failed')
@@ -210,8 +212,15 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
                         AND lower(trim(j2.title)) = lower(trim(jobs.title))
                   )
                 ORDER BY (priority_rank IS NULL), priority_rank, fit_score DESC, url
-                LIMIT 1
-            """, [config.DEFAULTS["max_apply_attempts"]] + params).fetchone()
+            """, [config.DEFAULTS["max_apply_attempts"]] + params).fetchall()
+            # A copy of a role that already waits for the user's review is not filled in again
+            from applypilot.apply.duplicates import split_held
+            row, held = split_held(conn, rows)
+            if held:
+                logger.info("Held back (same role is waiting for review): %s",
+                            "; ".join(f"{h['title']} @ {h['company']}" for h in held))
+                if row is None:
+                    add_event(f"[W{worker_id}] {len(held)} posting(s) held: same role waits for your review")
 
         if not row:
             conn.rollback()
@@ -242,6 +251,31 @@ def acquire_job(target_url: str | None = None, min_score: int = 7,
     except Exception:
         conn.rollback()
         raise
+
+
+def target_problem(target_url: str) -> str | None:
+    """Why `--url` cannot be applied to, in words the user can act on; None when it can."""
+    conn = get_connection()
+    like = f"%{target_url.split('?')[0].rstrip('/')}%"
+    rows = conn.execute(
+        "SELECT url, apply_status, applied_at, tailored_resume_path, fit_score, score_reasoning FROM jobs "
+        "WHERE url = ? OR application_url = ? OR application_url LIKE ? OR url LIKE ? "
+        "ORDER BY (url = ?) DESC", (target_url, target_url, like, like, target_url)).fetchall()
+    if not rows:
+        return "This posting is not in the database. Add it first: applypilot add URL --stdin --score"
+    if any(r["tailored_resume_path"] and r["apply_status"] not in ("in_progress", "applied") for r in rows):
+        return None
+    r = rows[0]
+    if r["apply_status"] == "applied":
+        return f"Already applied to on {str(r['applied_at'] or '')[:10] or 'an unknown date'}; not applying twice."
+    if r["apply_status"] == "in_progress":
+        return "This posting is being applied to right now."
+    if str(r["score_reasoning"] or "").startswith("EXCLUDED"):
+        return f"This posting is excluded. {r['score_reasoning']}"
+    if r["fit_score"] is None:
+        return "This posting is not scored yet. Run the score and tailor stages first."
+    return (f"No resume is linked to this posting (score {r['fit_score']}). "
+            f"Run the tailor stage with --min-score {r['fit_score']} or lower first.")
 
 
 def mark_result(url: str, status: str, error: str | None = None,
@@ -1023,6 +1057,12 @@ def main(limit: int = 1, target_url: str | None = None,
     except Exception as e:
         logger.error("Client priority failed: %s", e)
     console = Console()
+
+    if target_url:
+        problem = target_problem(target_url)
+        if problem:
+            console.print(f"[yellow]{problem}[/yellow]")
+            return
 
     effective_limit = 0 if continuous else limit
     mode_label = "continuous" if continuous else ("all pending jobs" if limit <= 0 else f"{limit} jobs")
