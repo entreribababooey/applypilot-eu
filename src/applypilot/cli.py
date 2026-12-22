@@ -932,7 +932,7 @@ def client_run(ctx: typer.Context, name: str = typer.Argument(..., help="Client 
     import sys
     folder = _client_folder(name)
     stages = list(ctx.args) or ["discover", "enrich", "score", "tailor", "--min-score", "6",
-                                "--only", "jobspy,francetravail"]
+                                "--only", "jobspy,francetravail,workday"]
     raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", "run", *stages],
                                           env=_client_env(folder)))
 

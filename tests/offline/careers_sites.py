@@ -1,0 +1,151 @@
+"""Employers' own career sites: finding one role when the job boards refuse, and searching them directly.
+The Workday answers are invented; nothing is sent."""
+import io
+import json
+import os
+import tempfile
+import urllib.error
+from pathlib import Path
+
+root = Path(tempfile.mkdtemp())
+folder = root / "ApplyPilot-clients" / "jeanne-martin"
+folder.mkdir(parents=True)
+os.environ.update(HOME=str(root), APPLYPILOT_DIR=str(folder))
+
+import _common  # noqa: E402,F401  (import path)
+
+from applypilot import client_export as ce  # noqa: E402
+from applypilot.client import build_company_index, client_companies, client_settings  # noqa: E402
+from applypilot.database import init_db  # noqa: E402
+from applypilot.discovery import careers, workday  # noqa: E402
+
+(folder / "searches.yaml").write_text("""
+queries:
+  - {query: Global Marketing Director, tier: 1}
+  - {query: Head of Growth, tier: 1}
+  - {query: Directeur Marketing, tier: 1, markets: [france]}
+client:
+  company_preset: global500_euronext100
+  companies_only: true
+  salary_min: 95000
+  countries: [Switzerland, United Kingdom]
+  search_by: keywords
+""", encoding="utf-8")
+conn = init_db()
+careers.time.sleep = lambda s: None
+
+# ── addresses ──
+pw = careers.parse_workday
+assert pw("https://roche.wd3.myworkdayjobs.com/en-US/roche-ext/job/Basel/Head_2025-1") == \
+    {"base_url": "https://roche.wd3.myworkdayjobs.com", "tenant": "roche", "site_id": "roche-ext"}
+assert pw("https://x.wd1.myworkdayjobs.com/Careers/job/Paris/T_1")["site_id"] == "Careers"
+assert pw("https://wd3.myworkdaysite.com/en-US/recruiting/acme/External/job/x")["tenant"] == "acme"
+assert pw("https://careers.roche.com/x") is None and pw(None) is None
+assert careers.search_page("https://careers.x.test/global/en/job/123/Head") == "https://careers.x.test/global/en/search-results?keywords={q}"
+assert careers.search_page("https://jobs.x.test/job/Basel-Head-of-X/987654/") == "https://jobs.x.test/search/?q={q}"
+assert careers.field_words(["Global Marketing Director", "Head of Growth", "VP Marketing"]) == {"marketing", "growth"}
+
+# ── an invented Workday ──
+LONG = "<p>" + "Lead the marketing team in Europe. " * 40 + "</p>"
+POSTINGS = {
+    "/job/Basel/Head-of-Growth_1": dict(title="Head of Growth", location="Basel", country="Switzerland"),
+    "/job/Basel/Head-of-Growth_2": dict(title="Head of Growth", location="Seoul", country="Korea"),
+    "/job/Basel/Brand-Marketing-Director_3": dict(title="Brand Marketing Director", location="Kaiseraugst",
+                                                  additionalLocations=["London"], country="Switzerland"),
+    "/job/Basel/Marketing-Intern_4": dict(title="Marketing Intern", location="Basel", country="Switzerland"),
+    "/job/Basel/Chemist_5": dict(title="Chemist", location="Basel", country="Switzerland"),
+    "/job/Basel/Old-Marketing_6": dict(title="Old Marketing Role", location="Basel", country="Switzerland", canApply=False),
+}
+FACETS = [{"facetParameter": "locationMainGroup", "values": [
+    {"facetParameter": "locationCountry", "descriptor": "Country", "values": [
+        {"descriptor": "Switzerland", "id": "ch1"}, {"descriptor": "Korea, Republic of", "id": "kr1"}]}]}]
+requests = []
+
+
+def fake_urlopen(req, timeout=30):
+    requests.append((req.full_url, json.loads(req.data) if req.data else None))
+    if "roche.wd3" not in req.full_url:
+        raise urllib.error.HTTPError(req.full_url, 422 if "barclays" in req.full_url else 503, "no", {}, None)
+    if req.data:
+        body = json.loads(req.data)
+        only = body["appliedFacets"].get("locationCountry")
+        hits = [(p, d) for p, d in POSTINGS.items() if not only or d["country"] == "Switzerland"]
+        return io.BytesIO(json.dumps({"total": len(hits), "facets": FACETS, "jobPostings": [
+            {"title": d["title"], "externalPath": p, "locationsText": d["location"]} for p, d in hits]}).encode())
+    d = dict(POSTINGS[req.full_url.split("roche-ext")[1]])
+    d["country"] = {"descriptor": d["country"]}
+    return io.BytesIO(json.dumps({"jobPostingInfo": {**d, "jobDescription": LONG}}).encode())
+
+
+workday._urlopen = fake_urlopen
+BASE = "https://roche.wd3.myworkdayjobs.com/roche-ext"
+index = build_company_index(client_companies(client_settings()))
+
+
+def add(url, title, company, location, app=None, fit=8):
+    conn.execute("INSERT INTO jobs (url, title, company, location, site, fit_score, score_reasoning, full_description, "
+                 "application_url) VALUES (?, ?, ?, ?, 'x', ?, 'Growth', ?, ?)",
+                 (url, title, company, location, fit, "text " * 400, app))
+    conn.commit()
+
+
+# ── one role ──
+sites = careers.Sites(conn, index, seeds=None)
+assert careers.find_role(sites, "Roche", "Head of Growth", "Basel, BS, Switzerland")["status"] == "unknown"   # no site known
+add("https://x.test/old", "Something", "Roche", "Basel, BS", app=BASE + "/job/Basel/Something_0", fit=2)
+sites = careers.Sites(conn, index, seeds=None)                                       # learnt from a posting's link
+assert [s["site_id"] for ss in sites.workday.values() for s in ss] == ["roche-ext"]
+got = careers.find_role(sites, "F. Hoffmann-La Roche", "Head of Growth (m/f/d)", "Basel, Basel, Switzerland")
+assert got["status"] == "live" and got["link"] == BASE + "/job/Basel/Head-of-Growth_1" and len(got["text"]) > 1000, got
+assert careers.find_role(sites, "Roche", "Head of Growth", "Zürich, ZH, Switzerland")["status"] == "absent"   # other city
+assert careers.find_role(sites, "Roche", "Head of Growth", "Switzerland")["status"] == "live"                 # country only
+assert careers.find_role(sites, "Roche", "Old Marketing Role", "Basel")["status"] == "absent"                 # cannot apply any more
+assert careers.find_role(sites, "Unlisted AG", "Head of Growth", "Basel")["status"] == "unknown"
+
+# ── the client's list when LinkedIn and Indeed refuse ──
+LI = "https://www.linkedin.com/jobs/view/"
+add(LI + "4491700001", "Head of Growth", "Roche", "Basel, BS, Switzerland")
+add(LI + "4491700002", "Head of Loyalty", "Roche", "Basel, BS, Switzerland")
+opened = []
+
+
+def refused(url, title):
+    opened.append(url)
+    return {"url": url, "status": 429, "text": "", "heads": "", "apply": False, "offsite": ""}
+
+
+out = ce.export(6, conn=conn, open_page=refused)
+assert [(i["title"], i["link"], i["source"]) for i in out["ready"]] == [
+    ("Head of Growth", BASE + "/job/Basel/Head-of-Growth_1", "公司官网")], out["ready"]
+assert LI + "4491700001" not in opened                                               # found without asking LinkedIn
+assert len(out["check"]) == 1 and "官网搜不到" in out["check"][0]["note"] and "429" in out["check"][0]["note"]
+
+# ── a link that now opens a list of openings: follow the role, or say that it is a list ──
+listing = {"url": "https://jobs.x.test/list", "status": 200, "text": "Openings: Head of Growth, Nurse", "heads": "Openings",
+           "h1": "Openings", "apply": True, "offsite": "", "links": [("Head of Growth\nBasel", "https://jobs.x.test/job/9")]}
+assert ce.judge(listing, "Head of Growth") == ("unsure", "打开的是职位列表，不是这个职位的页面")
+post = dict(listing, url="https://jobs.x.test/job/9", h1="Head of Growth", heads="Head of Growth", links=[])
+res = ce.check_role([{"title": "Head of Growth", "company": "UBS", "location": "Basel", "url": LI + "1", "application_url":
+                      "https://jobs.x.test/old"}], lambda u, t: post if u.endswith("/9") else listing)
+assert res["status"] == "live" and res["link"] == "https://jobs.x.test/job/9", res
+
+# ── searching the sites directly ──
+conn.execute("DELETE FROM jobs WHERE url LIKE '%linkedin%'")
+conn.commit()
+requests.clear()
+stats = careers.run_careers_discovery(workers=1, conn=conn)
+rows = {r["title"]: dict(r) for r in conn.execute("SELECT * FROM jobs WHERE strategy = 'workday_api'")}
+assert set(rows) == {"Head of Growth", "Brand Marketing Director"}, rows.keys()       # no intern, no chemist, no Korea
+r = rows["Brand Marketing Director"]
+assert r["location"] == "Kaiseraugst, Switzerland" and r["country"] == "Switzerland" and r["detail_scraped_at"], r
+assert r["application_url"] == BASE + "/job/Basel/Brand-Marketing-Director_3" and r["fit_score"] is None
+texts = [b["searchText"] for u, b in requests if b and "roche.wd3" in u]
+assert texts == ["Global Marketing Director", "Global Marketing Director", "Head of Growth"], texts      # English searches only
+state = json.loads((folder / "careers_sites.json").read_text(encoding="utf-8"))
+assert state["https://barclays.wd3.myworkdayjobs.com/external_career_site_barclays"]["ok"] is False      # wrong address: left out
+assert state["https://roche.wd3.myworkdayjobs.com/roche-ext"]["ok"] is True
+assert not any("astrazeneca" in k for k in state)                                     # did not answer: tried again next time
+requests.clear()
+assert careers.run_careers_discovery(workers=1, conn=conn)["new"] == 0
+assert not any("barclays" in u for u, _ in requests)
+print("career sites OK")

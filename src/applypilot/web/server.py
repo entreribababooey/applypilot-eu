@@ -1737,7 +1737,7 @@ def clients_start(slug: str, data: dict = Body(default={})):
     fh = open(log_path, "w", encoding="utf-8")
     cmd = [sys.executable, "-m", "applypilot.cli", "run", *stages, "--min-score", str(int(data.get("min_score") or 6))]
     if "discover" in stages:
-        cmd += ["--only", "jobspy,francetravail"]   # the sources that search by keyword + location
+        cmd += ["--only", "jobspy,francetravail,workday"]   # job boards, then the employers' own career sites
     proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                             env=_client_child_env(folder), cwd=str(folder))
     CLIENT_PROCS.setdefault(slug, {}).update({"run": proc, "log": str(log_path)})

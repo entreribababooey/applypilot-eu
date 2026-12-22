@@ -54,9 +54,13 @@ _READ_PAGE = r"""() => {
   return {
     text: (document.body ? document.body.innerText : "").slice(0, 60000),
     heads: heads.join(" | "),
+    h1: [document.title, ...[...document.querySelectorAll("h1")].map((e) => e.innerText || "")].join(" | "),
     apply: [...document.querySelectorAll("a,button,input[type=submit],input[type=button],[role=button]")]
       .some((e) => shown(e) && label(e).length < 60 && apply.test(label(e))),
     offsite: off ? off.innerHTML : "",
+    links: [...document.querySelectorAll("a[href]")].slice(0, 800)
+      .map((e) => [(e.innerText || e.getAttribute("aria-label") || "").trim().slice(0, 200), e.href])
+      .filter((x) => x[0] && x[1].startsWith("http")),
   };
 }"""
 
@@ -120,6 +124,8 @@ def judge(info: dict, title: str) -> tuple[str, str]:
         return "closed", f"页面写明已关闭（{marker}）"
     if not has_title(info, title):
         return "unsure", "页面上没找到这个职位名"
+    if title_links(info, title) and f" {title_key(title)} " not in f" {title_key(info.get('h1'))} ":
+        return "unsure", "打开的是职位列表，不是这个职位的页面"
     if not info.get("apply"):
         return "unsure", "页面上没找到申请按钮"
     return "live", ""
@@ -142,7 +148,9 @@ def read_page(page, url: str, title: str, timeout: float = 15.0) -> dict:
                 parts.append(frame.evaluate(_READ_PAGE))
             except Exception:                     # a frame that navigates or is cross-origin restricted
                 continue
+        info["links"] = [tuple(x) for p in parts for x in p["links"]]
         info.update(url=page.url, text="\n".join(p["text"] for p in parts), heads=" | ".join(p["heads"] for p in parts),
+                    h1=" | ".join(p["h1"] for p in parts),
                     apply=any(p["apply"] for p in parts), offsite=next((p["offsite"] for p in parts if p["offsite"]), ""))
         verdict = judge(info, title)[0]
         if verdict != "unsure" or info["status"] >= 400 or is_sign_in_wall(info["url"]) or time.time() >= end:
@@ -190,6 +198,24 @@ class LinkChecker:
         return info
 
 
+    def search(self, url: str, title: str) -> list[str] | None:
+        """Links with the job title on an employer's search page; None when the page did not answer."""
+        info = self.open(url, title)
+        if info.get("error") or (info.get("status") or 0) >= 400:
+            return None
+        return title_links(info, title)
+
+
+def title_links(info: dict, title: str) -> list[str]:
+    """Links whose text is the job title (alone, or as the first line of a result card)."""
+    key = title_key(title)
+    here = str(info.get("url") or "").split("#")[0].split("?")[0].rstrip("/")
+    out = [href for text, href in info.get("links") or []
+           if key and key in (title_key(text), title_key(text.splitlines()[0])) and not board_name(href)
+           and href.split("#")[0].split("?")[0].rstrip("/") != here]
+    return list(dict.fromkeys(out))
+
+
 # ── one role ─────────────────────────────────────────────────────────────────
 
 _TRACKING = re.compile(r"^(utm_.*|gclid|fbclid|trk|trackingId|refId)$", re.I)
@@ -207,10 +233,12 @@ def clean_link(url: str) -> str:
         else urlunparse(parts._replace(query=urlencode(query)))
 
 
-def check_role(copies: list[dict], open_page) -> dict:
+def check_role(copies: list[dict], open_page, careers=None) -> dict:
     """Find a working link for one role from all its copies.
 
-    Returns {status, link, note, text}: the employer's page when it works, else a job board's."""
+    Order: the employer's link that came with the posting, the employer's own career site searched
+    for the title (`careers(company, title, location)`), then the job boards. Returns
+    {status, link, note, text}."""
     title = copies[0]["title"]
     employer, boards = [], []
     for c in copies:
@@ -218,36 +246,74 @@ def check_role(copies: list[dict], open_page) -> dict:
         if app and str(app).startswith("http") and not is_sign_in_wall(app):
             (boards if board_name(app) else employer).append(app)
         (boards if board_name(c["url"]) else employer).append(c["url"])
-    todo = [(u, True) for u in dict.fromkeys(employer)] + [(u, False) for u in dict.fromkeys(boards)]
-    seen, fallback, notes = set(), None, []
-    while todo:
-        url, own_site = todo.pop(0)
-        if url in seen:
-            continue
+    employer, boards = list(dict.fromkeys(employer)), list(dict.fromkeys(boards))
+    seen: set[str] = set()
+    notes: list[tuple[str, str]] = []
+    closed: dict | None = None
+
+    def own_site(url: str) -> dict | None:
+        nonlocal closed
+        todo = [url]
+        while todo and len(seen) < 12:
+            u = todo.pop(0)
+            if u in seen:
+                continue
+            seen.add(u)
+            info = open_page(u, title)
+            status, why = judge(info, title)
+            if status == "live" and not board_name(info["url"]):
+                return {"status": "live", "link": clean_link(info["url"]), "note": "", "text": info.get("desc") or info["text"]}
+            if status == "closed":
+                closed = closed or {"status": "closed", "link": u, "note": why, "text": ""}
+            else:
+                notes.append(("unsure", f"公司官网：{why}"))
+                if u == url:                      # sent to a list of openings: the role may be linked there
+                    todo += title_links(info, title)[:2]
+        return None
+
+    for url in employer:
+        found = own_site(url)
+        if found:
+            return found
+    absent = False
+    if careers:
+        got = careers(copies[0]["company"], title, copies[0]["location"])
+        if got["status"] == "live":
+            return {"status": "live", "link": clean_link(got["link"]), "note": "", "text": got.get("text", "")}
+        for url in got.get("links") or []:
+            found = own_site(url)
+            if found:
+                return found
+        absent = got["status"] == "absent"
+    if closed:
+        return closed
+    fallback = None
+    for url in boards:
+        if fallback:
+            break
         seen.add(url)
         info = open_page(url, title)
         status, why = judge(info, title)
-        final = clean_link(info["url"]) if status == "live" else url
-        if status == "closed" and own_site:
-            return {"status": "closed", "link": url, "note": why, "text": ""}
-        if status == "live" and own_site and not board_name(final):
-            return {"status": "live", "link": final, "note": "", "text": info.get("desc") or info["text"]}
         if status == "live":
-            fallback = fallback or {"status": "live", "link": final, "note": "", "text": info.get("desc") or info["text"]}
             direct = offsite_url(info.get("offsite", ""))
             if direct and direct not in seen:
-                todo.insert(0, (direct, True))
-        elif status == "closed":
-            notes.append(("closed", why))
+                found = own_site(direct)
+                if found:
+                    return found
+                if closed:
+                    return closed
+            fallback = {"status": "live", "link": clean_link(info["url"]), "note": "",
+                        "text": info.get("desc") or info["text"]}
         else:
-            notes.append(("unsure", f"{board_name(url) or '公司官网'}：{why}"))
+            notes.append((status, f"{board_name(url) or '网站'}：{why}"))
     if fallback:
         return fallback
-    if notes and all(s == "closed" for s, _ in notes):
+    if notes and all(k == "closed" for k, _ in notes):
         return {"status": "closed", "link": copies[0]["url"], "note": notes[0][1], "text": ""}
-    first = next((u for u in dict.fromkeys(employer)), copies[0]["url"])
-    return {"status": "unsure", "link": first, "note": "；".join(dict.fromkeys(w for s, w in notes if s == "unsure")),
-            "text": ""}
+    if absent:
+        notes.insert(0, ("unsure", "公司官网搜不到这个职位，可能已关闭"))
+    return {"status": "unsure", "link": (employer or boards)[0],
+            "note": "；".join(dict.fromkeys(w for k, w in notes if k == "unsure")), "text": ""}
 
 
 # ── the list ─────────────────────────────────────────────────────────────────
@@ -314,7 +380,7 @@ def _rescore(conn, urls: list[str], scorer=None) -> None:
 
 
 def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=None, scorer=None,
-               progress=lambda msg: None) -> dict:
+               progress=lambda msg: None, careers=None) -> dict:
     """{"ready": [...], "check": [...], "closed": [...]}: roles in the client's priority order."""
     conn = conn or get_connection()
     settings = client_settings() or {}
@@ -328,6 +394,11 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
         checker = LinkChecker()
         checker.__enter__()
         open_page = checker.open
+    sites = None
+    if careers is None:
+        from applypilot.discovery.careers import Sites, find_role
+        sites = Sites(conn, index)
+        careers = lambda company, title, location: find_role(sites, company, title, location, checker)  # noqa: E731
     results: dict[str, dict] = {}
     reread: list[str] = []
     try:
@@ -336,7 +407,7 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
             res = _known(copies, recheck, now)
             if res is None:
                 progress(f"[{i}/{len(groups)}] {copies[0]['company'] or '?'} - {copies[0]['title'][:60]}")
-                res = check_role(copies, open_page)
+                res = check_role(copies, open_page, careers)
                 _save_check(conn, copies, res, now)
             longest = max(len(c["full_description"] or "") for c in copies)
             if res["status"] == "live" and longest < SHORT_DESCRIPTION and not res.get("manual"):
@@ -353,6 +424,8 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
     finally:
         if checker:
             checker.__exit__(None, None, None)
+        if sites:
+            sites.save()
     old = {j["url"]: j for g in groups for j in g}
     _rescore(conn, reread, scorer)
     compute_priority(conn)
@@ -435,11 +508,11 @@ def write_xlsx(path: Path, items: list[dict], settings: dict, check: bool = Fals
 
 
 def export(min_score: int = 6, recheck: bool = False, new_only: bool = False, conn=None, open_page=None, scorer=None,
-           progress=lambda msg: None) -> dict:
+           progress=lambda msg: None, careers=None) -> dict:
     """Check the links and write the files. Returns the lists plus "file" and "check_file"."""
     conn = conn or get_connection()
     settings = client_settings() or {}
-    out = build_list(min_score, recheck, conn, open_page, scorer, progress)
+    out = build_list(min_score, recheck, conn, open_page, scorer, progress, careers)
     if new_only:
         out["ready"] = [i for i in out["ready"] if i["new"]]
     stem = f"{config.APP_DIR.name}_{datetime.now():%Y-%m-%d}"

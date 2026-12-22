@@ -90,6 +90,10 @@ def fake_open(url, title):
     return PAGES.get(url, page(status=403, url=url))
 
 
+def no_site(company, title, location):
+    return {"status": "unknown"}                     # employers' career sites: see careers_sites.py
+
+
 def fake_scorer():
     rows = conn.execute("SELECT url, full_description FROM jobs WHERE fit_score IS NULL").fetchall()
     assert [r[0] for r in rows] == [LI + "4491700005"] and "Oil trading desk" in rows[0][1]
@@ -97,7 +101,7 @@ def fake_scorer():
     conn.commit()
 
 
-out = ce.export(6, conn=conn, open_page=fake_open, scorer=fake_scorer)
+out = ce.export(6, conn=conn, open_page=fake_open, scorer=fake_scorer, careers=no_site)
 assert [(i["company"], i["link"], i["source"]) for i in out["ready"]] == [
     ("Roche", "https://careers.roche.com/job/7?a=1", "公司官网"),
     ("Aer Lingus", LI + "4491700002", "LinkedIn")], out["ready"]
@@ -114,13 +118,13 @@ assert "Novartis" in str(list(openpyxl.load_workbook(out["check_file"]).active.v
 # second run: nothing is opened again except what could not be confirmed; the operator confirms it by hand
 opened.clear()
 assert ce.set_link("https://ch.linkedin.com/jobs/view/growth-director-at-novartis-4491700004", "https://www.novartis.test/job/4", conn=conn) == 1
-out = ce.export(6, conn=conn, open_page=fake_open, scorer=fake_scorer)
+out = ce.export(6, conn=conn, open_page=fake_open, scorer=fake_scorer, careers=no_site)
 assert opened == [] and [i["company"] for i in out["ready"]] == ["Roche", "Novartis", "Aer Lingus"], (opened, out["ready"])
 assert {i["company"]: i["new"] for i in out["ready"]} == {"Roche": False, "Novartis": True, "Aer Lingus": False}
 assert [i["link"] for i in out["ready"] if i["company"] == "Novartis"] == ["https://www.novartis.test/job/4"]
-assert ce.export(6, new_only=True, conn=conn, open_page=fake_open)["ready"] == []
+assert ce.export(6, new_only=True, conn=conn, open_page=fake_open, careers=no_site)["ready"] == []
 assert ce.set_link(LI + "4491700002", closed=True, conn=conn) == 1
-assert "Aer Lingus" not in [i["company"] for i in ce.export(6, conn=conn, open_page=fake_open)["ready"]]
+assert "Aer Lingus" not in [i["company"] for i in ce.export(6, conn=conn, open_page=fake_open, careers=no_site)["ready"]]
 print("job list OK")
 
 # ── part 2: a real browser ──

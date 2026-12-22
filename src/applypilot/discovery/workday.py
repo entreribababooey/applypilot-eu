@@ -138,11 +138,12 @@ def _urlopen(req, timeout=30):
 
 # -- Workday API -------------------------------------------------------------
 
-def workday_search(employer: dict, search_text: str, limit: int = 20, offset: int = 0) -> dict:
+def workday_search(employer: dict, search_text: str, limit: int = 20, offset: int = 0,
+                   facets: dict | None = None) -> dict:
     """Search jobs via Workday CXS API. Returns JSON with total + jobPostings."""
     url = f"{employer['base_url']}/wday/cxs/{employer['tenant']}/{employer['site_id']}/jobs"
     payload = json.dumps({
-        "appliedFacets": {},
+        "appliedFacets": facets or {},
         "limit": limit,
         "offset": offset,
         "searchText": search_text,
@@ -470,6 +471,10 @@ def run_workday_discovery(employers: dict | None = None, workers: int = 1) -> di
         Dict with stats: found, new, existing, queries.
     """
     if employers is None:
+        from applypilot.client import client_settings
+        if client_settings():                     # a client: the career sites of the companies on his list
+            from applypilot.discovery.careers import run_careers_discovery
+            return run_careers_discovery()
         employers = load_employers()
 
     if not employers:
