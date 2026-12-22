@@ -214,6 +214,13 @@ def apply(
         )
         raise typer.Exit(code=1)
 
+    from applypilot.client import fixed_resume_mode
+    if fixed_resume_mode():
+        from applypilot.client_setup import ensure_account_password
+        if ensure_account_password(_profile_path.parent):
+            console.print("A password was set for this client's accounts on career sites. It is on the Profile page "
+                          "('Password for job-site accounts'); pass it on to the client.")
+
     # Check 3: Tailored resumes exist (skip for --gen with --url)
     if not (gen and url):
         conn = get_connection()
@@ -503,6 +510,38 @@ def send_email(
         f"subject={rec['subject']!r} message_id={rec['message_id']} "
         f"attachments={','.join(rec['attachments']) or 'none'}"
     )
+
+
+@app.command("ask-code")
+def ask_code(
+    site: str = typer.Option(..., "--site", help="Name of the site that sent the email."),
+    note: str = typer.Option("", "--note", help="Anything the person should know, e.g. that a code was rejected."),
+    wait: int = typer.Option(240, "--wait", help="Seconds to wait before giving the agent a sign of life."),
+) -> None:
+    """Used by the apply agent: wait for a person to pass on an email verification code."""
+    from applypilot.apply import email_code
+    from applypilot.inbox import notify
+    notify("ApplyPilot: email code needed", f"{site} {note}".strip() + f" | {email_code.command_hint()}")
+    typer.echo(email_code.ask(site, note, wait=wait))
+
+
+def _give_code(value: str, folder: Optional[Path], worker: Optional[int]) -> None:
+    from applypilot.apply import email_code
+    try:
+        site = email_code.give(value, folder=folder, worker=None if worker is None else str(worker))
+    except email_code.CodeError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=1)
+    console.print(f"[green]Passed on to the application at {site}.[/green]")
+
+
+@app.command()
+def code(
+    value: str = typer.Argument(..., help="The code from the email, its https:// link in quotes, or done."),
+    worker: Optional[int] = typer.Option(None, "--worker", help="Only when several applications are waiting."),
+) -> None:
+    """Pass an email verification code on to the application that waits for it."""
+    _give_code(value, None, worker)
 
 
 @app.command()
@@ -906,6 +945,16 @@ def client_apply(ctx: typer.Context, name: str = typer.Argument(..., help="Clien
     folder = _client_folder(name)
     raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", "apply", *ctx.args],
                                           env=_client_env(folder)))
+
+
+@client_app.command("code")
+def client_code(
+    name: str = typer.Argument(..., help="Client name."),
+    value: str = typer.Argument(..., help="The code from the email, its https:// link in quotes, or done."),
+    worker: Optional[int] = typer.Option(None, "--worker", help="Only when several applications are waiting."),
+) -> None:
+    """Pass an email verification code on to a client's application, e.g. `applypilot client code jean 123456`."""
+    _give_code(value, _client_folder(name), worker)
 
 
 @client_app.command("ui")

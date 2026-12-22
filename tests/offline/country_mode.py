@@ -77,6 +77,14 @@ if PART == "A":
     assert client.francetravail_departements(s) == []                      # France as a whole
     print("client created:", res["slug"], "| queries:", qs)
 
+    # career-site account password: set at creation, kept when the client is created again
+    pw = json.loads((folder / "profile.json").read_text())["personal"]["password"]
+    assert len(pw) == 16
+    client_setup.create_client("Alex Moreau", b"%PDF-1.4 fake", None, "", COUNTRIES, 95000, 150000,
+                               {"email": "alex@example.com"}, company_preset="global500_euronext100",
+                               priority="country", accept_recruiters=True, overwrite=True)
+    assert json.loads((folder / "profile.json").read_text())["personal"]["password"] == pw
+
     # add Canada, stop accepting recruiters, ask for 7-8 years (existing client, no re-creation)
     s2 = client_setup.set_client_locations(folder, "; ".join(ALL9))
     assert s2["client"]["countries"] == ALL9, s2["client"]["countries"]

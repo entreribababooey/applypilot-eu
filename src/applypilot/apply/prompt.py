@@ -443,7 +443,7 @@ def _apply_url(job: dict) -> str:
     return str(job.get("url") or "")
 
 
-def _build_duplicate_check(job: dict) -> str:
+def _build_duplicate_check(job: dict, mailbox: bool = True) -> str:
     """List postings already applied to (or filled in and waiting for the user's review) with the
     same title, so the agent can spot the same role at the same employer.
 
@@ -487,7 +487,8 @@ def _build_duplicate_check(job: dict) -> str:
         "another city, country, language or job board. If so, do NOT apply again: output RESULT:FAILED:duplicate_application "
         "and stop. A clearly DIFFERENT position at the same employer (different title and responsibilities, e.g. 'Data Scientist' "
         "vs 'Data Engineer') is NOT a duplicate: apply normally. "
-        "If unsure, check the Gmail inbox for a confirmation from that employer in the last 3 days. "
+        + ("If unsure, check the Gmail inbox for a confirmation from that employer in the last 3 days. "
+           if mailbox else "If unsure, continue and say so in the review summary. ") +
         "Only continue when it is clearly a different company.\n"
     )
 
@@ -625,7 +626,7 @@ def build_prompt(job: dict, tailored_resume: str,
             "the agency's own form is fine, but NEVER create an account or candidate profile on an agency's site. If "
             "the agency requires one to apply, stop: output RESULT:FAILED:recruiter_account_required.\n"
         )
-    duplicate_check = _build_duplicate_check(job)
+    duplicate_check = _build_duplicate_check(job, mailbox=not _fixed_mode(profile))
     captcha_section = _build_captcha_section()
 
     # The applypilot CLI is exposed on PATH by the launcher so --allowedTools
@@ -673,7 +674,17 @@ def build_prompt(job: dict, tailored_resume: str,
     # Email-only postings: NEVER send automatically. Create a local draft via
     # `applypilot send-email` and hand off for manual review (RESULT:READY_FOR_REVIEW).
     from applypilot.mailer import is_configured as _mailer_ready
-    has_gmail = (Path.home() / ".gmail-mcp" / "gcp-oauth.keys.json").exists()
+    # A client's mailbox is never opened: the person running ApplyPilot passes on codes and links.
+    client_run = _fixed_mode(profile)
+    has_gmail = not client_run and (Path.home() / ".gmail-mcp" / "gcp-oauth.keys.json").exists()
+    ask_code_steps = (
+        f'run this with the Bash tool (timeout 300000): {cover_cmd} ask-code --site "<name of the site>"\n'
+        "      It waits until the person running this types in what the email says. EMAIL_CODE=<code>: type the code in "
+        "the form. EMAIL_LINK=<url>: open it in a NEW tab, then go back to the application tab. EMAIL_DONE: it was dealt "
+        "with by hand in this browser, take a snapshot and continue. EMAIL_WAITING: run the same command again, 4 "
+        "times at most in total, then output RESULT:FAILED:email_code_needed. If the site rejects a code, have it send "
+        'one new code and run the command again with --note "code rejected, a new one was sent".'
+    )
     # How an application email should read (user rule 2026-11-13: fuller, and written like a person)
     email_style = (
         f'It is a real email from the candidate to the person hiring for "{job["title"]}", 130-200 words, plain text: '
@@ -720,7 +731,15 @@ def build_prompt(job: dict, tailored_resume: str,
             'If email-only (page says "email resume to X"): you have NO email draft tool configured. '
             "Output RESULT:FAILED:email_only_application and stop."
         )
-    if has_gmail:
+    reset_link_rule = ("open the candidate's Gmail in a new tab, open the newest reset email from this site, follow the link")
+    if client_run:
+        email_verification_rule = (
+            "Need an email verification code or a confirmation link? You have NO access to the candidate's mailbox: never "
+            "open Gmail or any other webmail. Have the site send the email ONCE, leave the application page open, then "
+            + ask_code_steps
+        )
+        reset_link_rule = "get the link from the reset email with the ask-code command of step 5f, open it"
+    elif has_gmail:
         email_verification_rule = "Need email verification? Use search_emails + read_email to get the code."
     else:
         email_verification_rule = (
@@ -729,7 +748,8 @@ def build_prompt(job: dict, tailored_resume: str,
             "to https://mail.google.com/mail/u/0/#inbox, snapshot, open the newest email from this site, read the code or "
             "click the confirmation link, then switch back to the application tab (browser_tabs action \"select\"). "
             "Only read the message that belongs to this application; do not open, send, delete or modify anything else. "
-            "If Gmail shows a sign-in page instead of the inbox, NEVER type a Google password: output RESULT:FAILED:login_issue."
+            "If Gmail shows a sign-in page instead of the inbox, NEVER type a Google password: close that tab and "
+            + ask_code_steps
         )
 
     # SSO domains the agent cannot sign into (loaded from config/sites.yaml)
@@ -873,7 +893,7 @@ Cover Letter PDF (upload if asked): {cl_upload_path or "none yet -- see the COVE
    5c. Regular login form (employer's own site)? Try sign in: {personal['email']} / {personal.get('password', '')} (if rejected for length, try its first 16 characters)
    5d. After clicking Login/Sign-in: browser_snapshot. If a CAPTCHA blocks login, stop immediately and output RESULT:CAPTCHA.
    5e. Sign in failed? Try sign up with same email and password.
-   5e2. Sign-up says the account/email ALREADY EXISTS? You are allowed to reset that site's password: click 'Forgot password', request the reset email, open the candidate's Gmail in a new tab, open the newest reset email from this site, follow the link, set the password to the profile password (if the site limits length, use its first 16 characters), then sign in and continue. Do this once per site; never reset a Google, Microsoft, LinkedIn or Gmail password.
+   5e2. Sign-up says the account/email ALREADY EXISTS? You are allowed to reset that site's password: click 'Forgot password', request the reset email, {reset_link_rule}, set the password to the profile password (if the site limits length, use its first 16 characters), then sign in and continue. Do this once per site; never reset a Google, Microsoft, LinkedIn or Gmail password.
    5f. {email_verification_rule}
    5g. After login, run browser_tabs action "list" again. Switch back to the application tab if needed.
    5h. All failed? Output RESULT:FAILED:login_issue. Do not loop.

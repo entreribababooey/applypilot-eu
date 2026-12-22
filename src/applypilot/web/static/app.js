@@ -122,7 +122,7 @@ const heldGroups = (paused, kind) => (GROUPS_OF[kind] || []).filter((g) => pause
 const human = (k) => k.replace(/^_+/, "").replace(/_/g, " ").replace(/\b\w/, (c) => c.toUpperCase());
 
 const ERR_LABEL = {
-  duplicate_application: "Duplicate (already applied)", login_issue: "Account sign-in", captcha: "CAPTCHA",
+  duplicate_application: "Duplicate (already applied)", login_issue: "Account sign-in", email_code_needed: "Email code not given", captcha: "CAPTCHA",
   expired: "Posting expired", not_eligible_work_auth: "Work rights", not_eligible_location: "Location",
   email_only_application: "Email-only", sso_required: "Single sign-on only", unsafe_verification: "Video / ID check",
   "missing info": "Missing info from you", no_result_line: "No result (agent stopped)",
@@ -136,6 +136,7 @@ const FAIL_HELP = {
   third_party_account_required: "The posting redirected to a job board or CV database that needs a new account. The agent did not create it; decide yourself, then apply by hand or skip.",
   contract_type_mismatch: "On the application page the role turned out to be freelance / independent only, which is outside your accepted contract types.",
   duplicate_application: "The same role at this employer was already applied to through another posting, so this copy was skipped on purpose.",
+  email_code_needed: "The site emailed a verification code and nobody passed it on in time. Apply again when the candidate can read out the code.",
   login_issue: "The employer's career site has an account under your email with a password the agent did not have. Password resets are now allowed, so a retry can get through.",
   captcha: "A CAPTCHA blocked the form. ApplyPilot paused and handed this job over for you to complete manually.",
   expired: "The posting was closed when the agent got there.",

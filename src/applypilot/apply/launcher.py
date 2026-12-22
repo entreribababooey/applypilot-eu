@@ -72,8 +72,10 @@ GMAIL_KEYS_PATH = Path.home() / ".gmail-mcp" / "gcp-oauth.keys.json"
 
 
 def gmail_available() -> bool:
-    """True when the Gmail MCP server has OAuth keys to work with."""
-    return GMAIL_KEYS_PATH.exists()
+    """True when the Gmail MCP server has OAuth keys to work with. Never for a client: the keys
+    open the operator's own mailbox."""
+    from applypilot.client import fixed_resume_mode
+    return GMAIL_KEYS_PATH.exists() and not fixed_resume_mode()
 
 
 def build_allowed_tools(include_gmail: bool = False,
@@ -81,8 +83,8 @@ def build_allowed_tools(include_gmail: bool = False,
     """Return the explicit Claude Code ``--allowedTools`` whitelist.
 
     Replaces ``--permission-mode bypassPermissions`` so the agent can only call
-    Playwright MCP browser tools, applypilot's own cover-letter / send-email
-    subcommands, scoped email draft writing, and (when configured) read-only
+    Playwright MCP browser tools, applypilot's own cover-letter / send-email /
+    ask-code subcommands, scoped email draft writing, and (when configured) read-only
     Gmail lookup tools. Arbitrary shell commands are forbidden.
     """
     tools: list[str] = ["mcp__playwright__*"]
@@ -90,6 +92,7 @@ def build_allowed_tools(include_gmail: bool = False,
         tools.extend([
             "Bash(applypilot cover-letter *)",
             "Bash(applypilot send-email *)",
+            "Bash(applypilot ask-code *)",
             "Edit(./application_email.txt)",
             "Write(./application_email.txt)",
         ])
@@ -581,6 +584,11 @@ def run_job(job: dict, port: int, worker_id: int = 0,
     # Put the active Python venv's bin directory first so `applypilot ...` matches the whitelist
     venv_bin = str(Path(sys.executable).parent)
     env["PATH"] = f"{venv_bin}{os.pathsep}{env.get('PATH', '')}"
+    # `applypilot ask-code` waits for a person: longer than the CLI's default two minutes per command
+    env["BASH_DEFAULT_TIMEOUT_MS"] = "300000"
+    env["APPLYPILOT_WORKER"] = str(worker_id)
+    from applypilot.apply import email_code
+    email_code.clear(worker=str(worker_id))
 
     update_state(worker_id, status="applying", job_title=job["title"],
                  company=job.get("site", ""), score=job.get("fit_score", 0),
@@ -651,6 +659,10 @@ def run_job(job: dict, port: int, worker_id: int = 0,
                                     desc = f"{name} ({len(inp['fields'])} fields)"
                                 elif "paths" in inp:
                                     desc = f"{name} upload"
+                                elif name == "Bash" and "ask-code" in str(inp.get("command", "")):
+                                    desc = "WAITING FOR THE EMAIL CODE"
+                                    add_event(f"[W{worker_id}] [bold yellow]Email code needed.[/bold yellow] In another "
+                                              f"terminal tab: {email_code.command_hint()}")
                                 else:
                                     desc = name
 
@@ -770,6 +782,7 @@ def run_job(job: dict, port: int, worker_id: int = 0,
         update_state(worker_id, status="failed", last_action=f"ERROR: {str(e)[:25]}")
         return f"failed:{str(e)[:100]}", duration_ms
     finally:
+        email_code.clear(worker=str(worker_id))
         with _claude_lock:
             _claude_procs.pop(worker_id, None)
         if proc is not None and proc.poll() is None:
