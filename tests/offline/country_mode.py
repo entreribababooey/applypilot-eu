@@ -95,6 +95,7 @@ if PART == "A":
     assert client_setup.set_client_option(folder, "accept_recruiters", "false")["accept_recruiters"] is False
     assert client_setup.set_client_option(folder, "experience_years", "7-8")["experience_years"] == [7, 8]
     assert client_setup.set_client_option(folder, "min_employees", "2000")["min_employees"] == 2000
+    assert client_setup.set_client_option(folder, "title_words", "PR, pricing")["title_words"] == ["PR", "pricing"]
     pe = client.parse_employees
     assert pe("10,000+") == (10000, None) and pe("1,001 to 5,000") == (1001, 5000) and pe("51-200") == (51, 200)
     assert pe("5k-10k") == (5000, 10000) and pe(12000) == (12000, 12000) and pe("2 000 salariés") == (2000, 2000)

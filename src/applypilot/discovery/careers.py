@@ -220,10 +220,33 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
 
 # ── discovery ────────────────────────────────────────────────────────────────
 
-def field_words(queries: list[str]) -> set[str]:
-    """The words of the client's searches that name his field; a title must hold one of them."""
-    words = {w for q in queries for w in _fold(q).split() if len(w) > 2}
-    return words - _LEVEL_WORDS
+# Marketing roles whose title does not say "marketing"
+_MARKETING_TERMS = ("omnichannel", "crm", "brand", "ecommerce", "e commerce", "loyalty", "campaign", "campaigns",
+                    "customer engagement", "customer experience", "customer communications", "customer lifecycle",
+                    "customer journey", "customer retention", "customer acquisition", "client engagement", "communications")
+# Words that name the field only together ("demand planning" and "power generation" are other jobs)
+_PAIRS = ("demand generation", "lead generation")
+
+
+def title_terms(queries: list[str], extra: list[str] | None = None) -> set[str]:
+    """Words and phrases that name the client's field; a title must hold one of them.
+    `extra`: client.title_words of searches.yaml."""
+    terms: set[str] = set()
+    for q in queries:
+        text = f" {_fold(q)} "
+        for pair in _PAIRS:
+            if f" {pair} " in text:
+                terms.add(pair)
+                text = text.replace(f" {pair} ", " ")
+        terms |= {w for w in text.split() if len(w) > 2 and w not in _LEVEL_WORDS}
+    if "marketing" in terms:
+        terms |= set(_MARKETING_TERMS)
+    return terms | {_fold(x) for x in extra or [] if _fold(x)}
+
+
+def in_field(title: str, terms: set[str]) -> bool:
+    text = f" {_fold(title)} "
+    return any(f" {t} " in text for t in terms)
 
 
 def country_facets(data: dict, countries: list[str]) -> dict | None:
@@ -244,7 +267,7 @@ def country_facets(data: dict, countries: list[str]) -> dict | None:
 def search_employer(sites: Sites, site: dict, queries: list[str], settings: dict, known: set[str]) -> list[dict]:
     """New postings of one employer that fit the client's field, level and countries, with full text."""
     countries = client_countries(settings)
-    words = field_words(queries)
+    terms = title_terms(queries, settings.get("title_words"))
     found: dict[str, dict] = {}
     facets: dict | None = None
     for i, q in enumerate(queries):
@@ -260,7 +283,7 @@ def search_employer(sites: Sites, site: dict, queries: list[str], settings: dict
                 data = _search(sites, site, q, facets) or {}
         for p in data.get("jobPostings") or []:
             path, title = p.get("externalPath"), p.get("title") or ""
-            if not path or path in found or excluded_title(title, settings) or not words & set(_fold(title).split()):
+            if not path or path in found or excluded_title(title, settings) or not in_field(title, terms):
                 continue
             place = detect_country(p.get("locationsText"))
             if countries and facets is None and place and place not in countries:

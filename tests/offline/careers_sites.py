@@ -43,7 +43,14 @@ assert pw("https://wd3.myworkdaysite.com/en-US/recruiting/acme/External/job/x")[
 assert pw("https://careers.roche.com/x") is None and pw(None) is None
 assert careers.search_page("https://careers.x.test/global/en/job/123/Head") == "https://careers.x.test/global/en/search-results?keywords={q}"
 assert careers.search_page("https://jobs.x.test/job/Basel-Head-of-X/987654/") == "https://jobs.x.test/search/?q={q}"
-assert careers.field_words(["Global Marketing Director", "Head of Growth", "VP Marketing"]) == {"marketing", "growth"}
+terms = careers.title_terms(["Global Marketing Director", "Head of Growth", "Director Demand Generation"], ["PR"])
+assert {"marketing", "growth", "demand generation", "omnichannel", "pr"} <= terms and not {"director", "demand"} & terms
+for t in ("Head of Customer Engagement Products, Pharma", "Head of Omnichannel Product Suite", "Head of CRM", "VP, Marketing",
+          "Head of Customer Communications & Retention", "Demand Generation Lead", "PR Director"):
+    assert careers.in_field(t, terms), t
+for t in ("Power Generation Engineer", "Demand Planning Manager", "Customer Service Agent", "Head of Finance"):
+    assert not careers.in_field(t, terms), t
+assert careers.title_terms(["Head of Finance"]) == {"finance"}                        # no marketing words for other fields
 
 # ── an invented Workday ──
 LONG = "<p>" + "Lead the marketing team in Europe. " * 40 + "</p>"

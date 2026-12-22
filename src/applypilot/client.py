@@ -38,6 +38,7 @@ Other options of the client block:
   fx: {CHF: 1.08, GBP: 1.20}               # EUR per unit, for salaries posted in other currencies
   experience_years: [7, 8]                 # keep postings whose stated requirement fits this range
   min_employees: 2000                      # employers known to be smaller are excluded
+  title_words: [pricing]                   # more title words for searches on employers' career sites
 """
 
 from __future__ import annotations

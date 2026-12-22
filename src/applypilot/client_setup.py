@@ -408,7 +408,7 @@ def set_client_locations(folder: Path, locations: str | list) -> dict:
     return cfg
 
 
-CLIENT_KEYS = {"min_employees", "accept_recruiters", "recruiter_rank", "experience_years", "salary_min", "salary_max",
+CLIENT_KEYS = {"title_words", "min_employees", "accept_recruiters", "recruiter_rank", "experience_years", "salary_min", "salary_max",
                "salary_hard_filter", "exclude_agencies", "agencies", "recruiters", "priority", "company_preset",
                "companies_only", "search_by", "exclude_titles", "fx"}
 
@@ -424,6 +424,8 @@ def set_client_option(folder: Path, key: str, value) -> dict:
         if key == "experience_years":
             nums = [int(x) for x in re.findall(r"\d{1,2}", value)]
             value = [min(nums), max(nums)] if nums else None
+        elif key == "title_words":                      # "partnerships, pricing"
+            value = [w.strip() for w in value.split(",") if w.strip()]
         else:
             value = yaml.safe_load(value)
     cfg.setdefault("client", {})[key] = value
