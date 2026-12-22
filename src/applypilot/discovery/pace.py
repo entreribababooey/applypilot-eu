@@ -21,13 +21,16 @@ class Pace:
         self.waits = waits                          # after a refusal; then the site is given up for now
         self.gap, self._next = base, 0.0
         self.refused_in_a_row = 0                   # sites given up one after the other
+        self.closed = False                         # no more requests: the run goes on without this site
 
     def call(self, fn, *args, **kw):
         waits, silent = [*self.waits, None], 0
         while True:
             left = self._next - time.time()
-            if left > 0:
+            if left > 0 and not self.closed:
                 time.sleep(left)
+            if self.closed:
+                raise SlowDown("no more requests in this run")
             self._next = time.time() + self.gap
             try:
                 out = fn(*args, **kw)

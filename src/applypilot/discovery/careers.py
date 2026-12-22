@@ -42,6 +42,7 @@ SITES_CSV = Path(__file__).resolve().parent.parent / "data" / "workday_sites.csv
 OTHERS_CSV = SITES_CSV.with_name("career_sites.csv")
 RETRY_BAD_AFTER_DAYS = 14
 RESULTS_PER_SEARCH = 20
+PATIENCE_MINUTES = 10           # so long without one employer done: the rest is left for another run
 REST_HOURS = 3                  # a Workday data centre that kept refusing is left alone that long
 PAGES_PER_SEARCH = 4            # the next page is read only while titles still fit
 SEARCH_AGAIN_HOURS = 12         # a run that was cut short goes on with the employers it had not reached
@@ -658,17 +659,30 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
                  ", ".join(f"{n} ({len(ss)})" for n, ss in lanes.items()))
     for name, waiting in lanes.items():
         threading.Thread(target=lane, args=(name, list(waiting)), daemon=True).start()
+    open_lanes = set(lanes)
     while running:
-        who, jobs, complete = answers.get()
+        try:
+            who, jobs, complete = answers.get(timeout=PATIENCE_MINUTES * 60)
+        except queue.Empty:                            # let the scoring begin
+            for name in open_lanes:
+                pace_for(sites, lanes[name][0]).closed = True
+                sites.rest(name)
+            stats["left"] += left
+            log.warning("Workday %s: no employer done in %d minutes, %d are left for a run in %d hours or later",
+                        " and ".join(sorted(open_lanes)), PATIENCE_MINUTES, left, REST_HOURS)
+            break
         if isinstance(who, str):                       # this data centre is through: (name, employers left, refused?)
             running -= 1
+            open_lanes.discard(who)
+            left -= jobs
             stats["left"] += jobs
             if complete and jobs:
                 sites.rest(who)
+                sites.save()                           # also when the run is stopped by hand
                 log.warning("Workday %s keeps refusing: %d employers there are left for a run in %d hours or later",
                             who, jobs, REST_HOURS)
             continue
-        left -= complete
+        left -= complete or not sites.usable(who)
         finish(who, jobs, complete, left)
     stats["sites"] = len(every) + len(others)
     stats["bad"] = sum(1 for s in every + others if not sites.usable(s))

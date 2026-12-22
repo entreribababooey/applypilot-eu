@@ -279,6 +279,32 @@ assert (got["new"], got["left"]) == (3, 3) and "s5" not in {h for _, h in hits},
 hits.clear()
 assert run()["left"] == 3 and not hits
 
+# a data centre that lets a request through now and then must not hold up the run
+import threading  # noqa: E402
+
+state_file.unlink()
+conn.execute("DELETE FROM jobs")
+conn.commit()
+stuck = threading.Event()
+
+
+def crawling(req, timeout=30):
+    if ".wd5." in req.full_url:
+        stuck.wait(20)
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+    return limited_urlopen(req, timeout)
+
+
+always.clear()
+careers.PACES.clear()
+careers.PATIENCE_MINUTES = 0.02
+workday._urlopen = crawling
+got = careers.run_careers_discovery(conn=conn)
+assert (got["new"], got["left"]) == (3, 3) and careers.PACES["wd5"].closed, got
+saved = json.loads(state_file.read_text(encoding="utf-8"))
+assert list(saved["_rest"]) == ["wd5"], saved["_rest"]
+stuck.set()
+
 # an address that finds nothing at all is left out, and said so
 workday._urlopen = lambda req, timeout=30: io.BytesIO(b'{"total": 0, "jobPostings": []}')
 careers.PACES.clear()
