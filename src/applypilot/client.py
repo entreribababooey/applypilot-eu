@@ -333,7 +333,10 @@ _UNAMBIGUOUS_CODES = {"us", "de", "nl", "es", "it", "uk", "gb", "ie", "is", "mc"
 
 
 def _fold(text: str) -> str:
-    text = unicodedata.normalize("NFKD", str(text or "")).encode("ascii", "ignore").decode().lower()
+    text = unicodedata.normalize("NFKD", str(text or ""))
+    # typographic punctuation separates words like its plain form ("doesn’t", "Marketing–Digital")
+    text = "".join(" " if ord(c) > 127 and unicodedata.category(c)[0] in "PSZ" else c for c in text)
+    text = text.encode("ascii", "ignore").decode().lower()
     return " ".join(re.sub(r"[^a-z0-9]+", " ", text).split())
 
 

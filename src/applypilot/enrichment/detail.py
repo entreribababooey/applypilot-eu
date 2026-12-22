@@ -307,6 +307,8 @@ APPLY_SELECTORS = [
 ]
 
 DESCRIPTION_SELECTORS = [
+    '.show-more-less-html__markup',      # LinkedIn's public posting page
+    '.description__text',
     '#job-description',
     '#job_description',
     '#jobDescriptionText',

@@ -156,6 +156,13 @@ _ALL_COLUMNS: dict[str, str] = {
     "company": "TEXT",
     "country": "TEXT",          # country the posting was searched in (client mode)
     "company_employees": "TEXT",  # employer headcount as the job board gives it ("10,000+")
+    # Job list for a client who applies himself (client_export.py)
+    "link_status": "TEXT",      # live | closed | unsure
+    "link_url": "TEXT",         # the link that was checked
+    "link_note": "TEXT",
+    "link_checked_at": "TEXT",
+    "link_manual": "INTEGER",   # 1 = confirmed by hand
+    "exported_at": "TEXT",
     "strategy": "TEXT",
     "discovered_at": "TEXT",
     # Enrichment

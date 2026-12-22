@@ -947,6 +947,75 @@ def client_apply(ctx: typer.Context, name: str = typer.Argument(..., help="Clien
                                           env=_client_env(folder)))
 
 
+@client_app.command("jobs")
+def client_jobs(
+    name: str = typer.Argument(..., help="Client name."),
+    min_score: int = typer.Option(6, "--min-score", help="Lowest fit score to include."),
+    recheck: bool = typer.Option(False, "--recheck", help="Open every link again, also those checked in the last 24 hours."),
+    new_only: bool = typer.Option(False, "--new-only", help="Only postings not delivered in an earlier list."),
+) -> None:
+    """Excel list of matching postings with checked links, for a client who applies himself."""
+    import subprocess
+    import sys
+    folder = _client_folder(name)
+    args = ["job-list", "--min-score", str(min_score)]
+    args += ["--recheck"] * recheck + ["--new-only"] * new_only
+    raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", *args], env=_client_env(folder)))
+
+
+@app.command("job-list", hidden=True)
+def job_list(min_score: int = typer.Option(6, "--min-score"), recheck: bool = typer.Option(False, "--recheck"),
+             new_only: bool = typer.Option(False, "--new-only")) -> None:
+    """`applypilot client jobs`, inside the client's data folder."""
+    _bootstrap()
+    from rich.markup import escape
+    from applypilot.client_export import export
+    out = export(min_score, recheck, new_only, progress=lambda m: console.print(f"[dim]{escape(m)}[/dim]"))
+    if out["file"]:
+        fresh = sum(1 for i in out["ready"] if i["new"])
+        console.print(f"\n[bold green]{len(out['ready'])} 个职位链接已核实有效[/bold green]（{fresh} 个是新的）")
+        for i in out["ready"]:
+            console.print(f"  {i['fit_score']}  {i['country']} · {i['company']} · {escape(i['title'][:60])}  [dim]{i['source']}[/dim]")
+        console.print(f"发给客户的文件：{out['file']}", soft_wrap=True)
+    else:
+        console.print("\n[yellow]没有可以直接发给客户的职位。[/yellow]")
+    if out["check"]:
+        console.print(f"\n[yellow]{len(out['check'])} 个没能自动核实，请你打开看一眼[/yellow]（没有放进客户的文件）")
+        for i in out["check"]:
+            console.print(f"  {i['fit_score']}  {i['company']} · {escape(i['title'][:60])}\n     {escape(i['note'])}\n     {i['link']}",
+                          soft_wrap=True)
+        console.print(f"清单：{out['check_file']}", soft_wrap=True)
+    if out["closed"]:
+        console.print(f"\n[dim]{len(out['closed'])} 个已经关闭，去掉了："
+                      + "；".join(f"{i['company']} {escape(i['title'][:40])}" for i in out["closed"]) + "[/dim]")
+    if out["dropped"]:
+        console.print(f"\n[dim]{len(out['dropped'])} 个读完完整描述后不再符合要求，去掉了："
+                      + "；".join(f"{i['company']} {escape(i['title'][:40])}" for i in out["dropped"]) + "[/dim]")
+
+
+@client_app.command("link")
+def client_link(
+    name: str = typer.Argument(..., help="Client name."),
+    posting: str = typer.Argument(..., help="Link of the posting, as shown in the list."),
+    to: Optional[str] = typer.Option(None, "--to", help="Better link you found, e.g. on the employer's own site."),
+    closed: bool = typer.Option(False, "--closed", help="The posting is closed: leave it out."),
+) -> None:
+    """Record what you saw when you opened a posting by hand (works, or closed), then run `client jobs` again."""
+    import os
+    os.environ["APPLYPILOT_DIR"] = str(_client_folder(name))
+    from applypilot.client_export import set_link
+    from applypilot.database import init_db
+    try:
+        n = set_link(posting, to, closed, conn=init_db(Path(os.environ["APPLYPILOT_DIR"]) / "applypilot.db"))
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=1)
+    if not n:
+        console.print("[red]No posting with this link for this client.[/red]")
+        raise typer.Exit(code=1)
+    console.print("[green]Noted: " + ("closed, left out of the list." if closed else "link confirmed.") + "[/green]")
+
+
 @client_app.command("code")
 def client_code(
     name: str = typer.Argument(..., help="Client name."),
