@@ -32,7 +32,19 @@ client:
   search_by: keywords
 """, encoding="utf-8")
 conn = init_db()
-careers.time.sleep = lambda s: None
+
+
+class Clock:
+    """No real waiting: sleeping moves the clock."""
+    now = 1_000_000.0
+    time = staticmethod(lambda: Clock.now)
+
+    @staticmethod
+    def sleep(s):
+        Clock.now += s
+
+
+careers.time = Clock
 
 # ── addresses ──
 pw = careers.parse_workday
@@ -140,19 +152,83 @@ assert res["status"] == "live" and res["link"] == "https://jobs.x.test/job/9", r
 conn.execute("DELETE FROM jobs WHERE url LIKE '%linkedin%'")
 conn.commit()
 requests.clear()
-stats = careers.run_careers_discovery(workers=1, conn=conn)
+stats = careers.run_careers_discovery(conn=conn)
 rows = {r["title"]: dict(r) for r in conn.execute("SELECT * FROM jobs WHERE strategy = 'workday_api'")}
 assert set(rows) == {"Head of Growth", "Brand Marketing Director"}, rows.keys()       # no intern, no chemist, no Korea
 r = rows["Brand Marketing Director"]
 assert r["location"] == "Kaiseraugst, Switzerland" and r["country"] == "Switzerland" and r["detail_scraped_at"], r
 assert r["application_url"] == BASE + "/job/Basel/Brand-Marketing-Director_3" and r["fit_score"] is None
 texts = [b["searchText"] for u, b in requests if b and "roche.wd3" in u]
-assert texts == ["Global Marketing Director", "Global Marketing Director", "Head of Growth"], texts      # English searches only
+assert texts == ["Global Marketing Director", "Global Marketing Director", "Head of Growth",
+                 "Head of Omnichannel CRM Customer Engagement"], texts                # English searches only
 state = json.loads((folder / "careers_sites.json").read_text(encoding="utf-8"))
 assert state["https://barclays.wd3.myworkdayjobs.com/external_career_site_barclays"]["ok"] is False      # wrong address: left out
 assert state["https://roche.wd3.myworkdayjobs.com/roche-ext"]["ok"] is True
 assert not any("astrazeneca" in k for k in state)                                     # did not answer: tried again next time
 requests.clear()
-assert careers.run_careers_discovery(workers=1, conn=conn)["new"] == 0
-assert not any("barclays" in u for u, _ in requests)
+assert careers.run_careers_discovery(conn=conn)["new"] == 0
+assert not any("barclays" in u or "roche.wd3" in u for u, _ in requests)            # wrong address; searched a moment ago
+assert any("astrazeneca" in u for u, _ in requests)                                 # did not answer before: asked again
+assert careers.short_queries(["VP Marketing", "Global Marketing Director", "Head of Digital Marketing", "Head of Growth",
+                              "Director Account Based Marketing"])[:-1] == ["VP Marketing", "Head of Digital Marketing", "Head of Growth"]
+
+# ── "too many requests" ──
+ROLE = {"title": "Head of Marketing", "externalPath": "/job/Zurich/Head-of-Marketing_9", "locationsText": "Zurich"}
+hits, always, busy_until = [], set(), {"n": 0}
+
+
+def limited_urlopen(req, timeout=30):
+    host = req.full_url.split("/")[2].split(".")[0]
+    hits.append((Clock.now, host))
+    if host in always or "*" in always or busy_until["n"] > 0:
+        busy_until["n"] -= 1
+        raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+    if req.data:
+        first = json.loads(req.data)["offset"] == 0
+        return io.BytesIO(json.dumps({"total": 45 if first else 0, "jobPostings": [
+            ROLE if first else dict(ROLE, title="Chemist", externalPath="/job/Zurich/Chemist_8")]}).encode())
+    return io.BytesIO(json.dumps({"jobPostingInfo": {"title": ROLE["title"], "location": "Zurich", "country": {"descriptor":
+                                  "Switzerland"}, "jobDescription": LONG}}).encode())
+
+
+def run(**refusing):
+    hits.clear()
+    careers.PACE = careers.Pace()
+    always.clear()
+    always.update(refusing.get("hosts", ()))
+    busy_until["n"] = refusing.get("first", 0)
+    return careers.run_careers_discovery(conn=conn)
+
+
+workday._urlopen = limited_urlopen
+seeds = folder / "seeds.csv"
+names = ["UBS", "Nestlé", "Novartis", "Barclays", "HSBC", "AstraZeneca"]
+seeds.write_text("company,url\n" + "".join(f"{n},https://s{i}.wd3.myworkdayjobs.com/Careers\n" for i, n in enumerate(names)),
+                 encoding="utf-8")
+real_sites = careers.Sites
+careers.Sites = lambda c, i: real_sites(c, i, seeds=seeds)
+conn.execute("DELETE FROM jobs")
+conn.commit()
+state_file = folder / "careers_sites.json"
+
+state_file.unlink()
+got = run(first=1)                                                                  # refused once: waits, loses nothing
+assert (got["new"], got["left"]) == (6, 0), got
+assert hits[1][0] - hits[0][0] >= 30 and hits[1][1] == hits[0][1]
+assert min(b[0] - a[0] for a, b in zip(hits, hits[1:])) >= careers.Pace.BASE - 1e-6  # never two at once
+assert run()["new"] == 0 and not hits                                               # a second run repeats nothing
+
+state_file.unlink()
+got = run(hosts=["s0"])                                                             # one site always refuses: the others are searched
+assert got["left"] == 1 and {h for _, h in hits} == {f"s{i}" for i in range(6)}, got
+assert hits[-1][1] == "s0"                                                          # and it is asked again at the end
+assert run()["left"] == 0 and {h for _, h in hits} == {"s0"}                        # the next run asks only that one
+
+state_file.unlink()
+got = run(hosts=["*"])                                                              # everything refuses: stop early
+assert got["left"] == 6 and len(hits) == 9, (got, len(hits))
+index = build_company_index(client_companies(client_settings()))
+one = careers.Sites(conn, index)
+hits.clear()
+assert careers.find_role(one, "UBS", "Head of Marketing", "Zurich")["status"] == "unknown" and not hits    # boards are asked instead
 print("career sites OK")

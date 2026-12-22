@@ -13,13 +13,13 @@ their public search page in the browser.
 """
 
 import csv
+import hashlib
 import json
 import logging
 import re
 import sqlite3
 import time
 import urllib.error
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote_plus, urlparse
@@ -38,6 +38,8 @@ log = logging.getLogger(__name__)
 SITES_CSV = Path(__file__).resolve().parent.parent / "data" / "workday_sites.csv"
 RETRY_BAD_AFTER_DAYS = 14
 RESULTS_PER_SEARCH = 20
+PAGES_PER_SEARCH = 3            # the next page is read only while titles still fit
+SEARCH_AGAIN_HOURS = 12         # a run that was cut short goes on with the employers it had not reached
 _LOCALE = re.compile(r"^[a-z]{2}-[A-Za-z]{2}$")
 # Words of a search that say nothing about the field ("Global Marketing Director" -> marketing)
 _LEVEL_WORDS = set("head of global director directeur directrice vp vice president senior manager lead leader chief "
@@ -91,6 +93,7 @@ class Sites:
         self.index = index
         self.workday: dict[str, list[dict]] = {}
         self.pages: dict[str, list[str]] = {}
+        self.refused: set[str] = set()          # sites that refused in this run
         self._state_path = config.APP_DIR / "careers_sites.json"
         try:
             self._state = json.loads(self._state_path.read_text(encoding="utf-8"))
@@ -127,7 +130,18 @@ class Sites:
                     datetime.now(timezone.utc) - datetime.fromisoformat(s["at"]) < timedelta(days=RETRY_BAD_AFTER_DAYS))
 
     def note(self, site: dict, ok: bool) -> None:
-        self._state[_key(site)] = {"ok": ok, "at": datetime.now(timezone.utc).isoformat(), "company": site["name"]}
+        self._state[_key(site)] = {**self._state.get(_key(site), {}), "ok": ok, "company": site["name"],
+                                   "at": datetime.now(timezone.utc).isoformat()}
+
+    def done(self, site: dict, sign: str) -> bool:
+        s = self._state.get(_key(site)) or {}
+        return s.get("sign") == sign and \
+            datetime.now(timezone.utc) - datetime.fromisoformat(s["searched"]) < timedelta(hours=SEARCH_AGAIN_HOURS)
+
+    def mark(self, site: dict, sign: str) -> None:
+        self._state.setdefault(_key(site), {"ok": True, "company": site["name"],
+                                            "at": datetime.now(timezone.utc).isoformat()}).update(
+            sign=sign, searched=datetime.now(timezone.utc).isoformat())
 
     def save(self) -> None:
         self._state_path.write_text(json.dumps(self._state, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -135,10 +149,60 @@ class Sites:
 
 # ── Workday ──────────────────────────────────────────────────────────────────
 
-def _search(sites: Sites, site: dict, text: str, facets: dict | None = None) -> dict | None:
+class SlowDown(Exception):
+    """A site keeps answering "too many requests"."""
+
+
+class Pace:
+    """One request at a time for all Workday sites: they share servers, so they are counted together."""
+
+    BASE, SLOWEST = 1.2, 6.0        # seconds between two requests
+    WAITS = (30, 60)                # after a refusal; then the site is given up for now
+
+    def __init__(self) -> None:
+        self.gap, self._next = self.BASE, 0.0
+        self.refused_in_a_row = 0   # sites given up one after the other
+
+    def call(self, fn, *args, **kw):
+        for wait in (*self.WAITS, None):
+            left = self._next - time.time()
+            if left > 0:
+                time.sleep(left)
+            self._next = time.time() + self.gap
+            try:
+                out = fn(*args, **kw)
+            except urllib.error.HTTPError as e:
+                if e.code != 429:
+                    raise
+                self.gap = min(self.gap * 1.5, self.SLOWEST)
+                if wait is None:
+                    self.refused_in_a_row += 1
+                    raise SlowDown("too many requests") from e
+                asked = str((e.headers or {}).get("Retry-After") or "")
+                wait = min(max(int(asked) if asked.isdigit() else 0, wait), 300)
+                log.info("Too many requests: waiting %d s, then one request every %.1f s", wait, self.gap)
+                self._next = time.time() + wait
+            else:
+                self.refused_in_a_row = 0
+                self.gap = max(self.gap * 0.97, self.BASE)
+                return out
+
+    @property
+    def blocked(self) -> bool:
+        """Several sites in a row refused: it is the connection that is limited, not one site."""
+        return self.refused_in_a_row >= 3
+
+
+PACE = Pace()
+
+
+def _search(sites: Sites, site: dict, text: str, facets: dict | None = None, offset: int = 0) -> dict | None:
     """One search on a Workday site; None when the site does not answer. Wrong addresses are remembered."""
     try:
-        data = workday.workday_search(site, text, limit=RESULTS_PER_SEARCH, facets=facets)
+        data = PACE.call(workday.workday_search, site, text, limit=RESULTS_PER_SEARCH, offset=offset, facets=facets)
+    except SlowDown:
+        sites.refused.add(_key(site))
+        raise
     except urllib.error.HTTPError as e:
         if e.code in (400, 404, 410, 422) and not facets:
             sites.note(site, False)
@@ -154,7 +218,7 @@ def _search(sites: Sites, site: dict, text: str, facets: dict | None = None) -> 
 
 
 def _detail(site: dict, path: str) -> dict:
-    return workday.workday_detail(site, path).get("jobPostingInfo") or {}
+    return PACE.call(workday.workday_detail, site, path).get("jobPostingInfo") or {}
 
 
 def public_url(site: dict, path: str, info: dict | None = None) -> str:
@@ -189,9 +253,13 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
     answered = False
     want = title_key(title)
     for site in sites.workday.get(name, []) if name else []:
-        if not sites.usable(site):
+        if not sites.usable(site) or PACE.blocked or _key(site) in sites.refused:
+            continue                                      # the job boards are asked instead
+        try:
+            data = _search(sites, site, title)
+        except SlowDown:
+            log.warning("%s: career site refuses for now, looking elsewhere", name)
             continue
-        data = _search(sites, site, title)
         if data is None:
             continue
         answered = True
@@ -202,7 +270,8 @@ def find_role(sites: Sites, company: str, title: str, location: str | None, chec
                 info = _detail(site, p["externalPath"])
             except Exception as e:
                 log.warning("%s: posting not read: %s", name, e)
-                continue
+                answered = False                          # it is listed, so never report it as absent
+                break
             if info.get("canApply") is False or not _same_place(location, _places(info) or p.get("locationsText") or ""):
                 continue
             return {"status": "live", "link": public_url(site, p["externalPath"], info),
@@ -249,6 +318,20 @@ def in_field(title: str, terms: set[str]) -> bool:
     return any(f" {t} " in text for t in terms)
 
 
+def short_queries(queries: list[str]) -> list[str]:
+    """One search per field instead of one per title: "VP Marketing" and "Global Marketing Director" are the same
+    search for a career site, and the level is judged on the results."""
+    out, seen = [], set()
+    for q in queries:
+        core = " ".join(w for w in _fold(q).split() if w not in _LEVEL_WORDS)
+        if core and core not in seen:
+            seen.add(core)
+            out.append(q)
+    if "marketing" in seen:
+        out.append("Head of Omnichannel CRM Customer Engagement")
+    return out
+
+
 def country_facets(data: dict, countries: list[str]) -> dict | None:
     """Workday's own filter values for the client's countries, read from a search answer."""
     def walk(facets):
@@ -264,40 +347,56 @@ def country_facets(data: dict, countries: list[str]) -> dict | None:
     return None
 
 
-def search_employer(sites: Sites, site: dict, queries: list[str], settings: dict, known: set[str]) -> list[dict]:
-    """New postings of one employer that fit the client's field, level and countries, with full text."""
+def search_employer(sites: Sites, site: dict, queries: list[str], terms: set[str], settings: dict,
+                    known: set[str]) -> tuple[list[dict], bool]:
+    """New postings of one employer that fit the client's field, level and countries, with full text,
+    and whether every search was answered."""
     countries = client_countries(settings)
-    terms = title_terms(queries, settings.get("title_words"))
     found: dict[str, dict] = {}
     facets: dict | None = None
+    complete = True
     for i, q in enumerate(queries):
         pause.wait_if_paused("discover")
         data = _search(sites, site, q, facets)
-        if data is None:
-            break
-        if i == 0 and countries:
+        if data and i == 0 and countries:
             facets = country_facets(data, countries)
             if facets is not None and not any(facets.values()):
                 break                                 # the employer has no opening in the client's countries
             if facets:
-                data = _search(sites, site, q, facets) or {}
-        for p in data.get("jobPostings") or []:
-            path, title = p.get("externalPath"), p.get("title") or ""
-            if not path or path in found or excluded_title(title, settings) or not in_field(title, terms):
-                continue
-            place = detect_country(p.get("locationsText"))
-            if countries and facets is None and place and place not in countries:
-                continue
-            found[path] = p
-        time.sleep(0.5)
+                data = _search(sites, site, q, facets)
+        total = (data or {}).get("total") or 0        # only the first page tells the total
+        for page in range(PAGES_PER_SEARCH):
+            if page:
+                data = _search(sites, site, q, facets, offset=page * RESULTS_PER_SEARCH)
+            if data is None:
+                complete = False
+                break
+            fits = 0
+            for p in data.get("jobPostings") or []:
+                path, title = p.get("externalPath"), p.get("title") or ""
+                if not path or not in_field(title, terms):
+                    continue
+                fits += 1
+                place = detect_country(p.get("locationsText"))
+                if path in found or excluded_title(title, settings) or \
+                        (countries and facets is None and place and place not in countries):
+                    continue
+                found[path] = p
+            if not fits or total <= (page + 1) * RESULTS_PER_SEARCH:
+                break
+        if not complete:
+            break
     out = []
     for path, p in found.items():
-        if public_url(site, path) in known or any(path in k for k in known):
+        if any(path in k and k.startswith(site["base_url"]) for k in known):       # with or without /en-US/
             continue
         try:
             info = _detail(site, path)
+        except SlowDown:
+            raise
         except Exception as e:
             log.warning("%s: posting not read: %s", site["name"], e)
+            complete = False
             continue
         if info.get("canApply") is False:
             continue
@@ -314,8 +413,7 @@ def search_employer(sites: Sites, site: dict, queries: list[str], settings: dict
         out.append({"url": public_url(site, path, info), "title": info.get("title") or p.get("title"),
                     "company": site["name"], "country": country, "location": place,
                     "description": workday.strip_html(info.get("jobDescription") or "")})
-        time.sleep(0.3)
-    return out
+    return out, complete
 
 
 def store(conn: sqlite3.Connection, jobs: list[dict]) -> int:
@@ -335,38 +433,59 @@ def store(conn: sqlite3.Connection, jobs: list[dict]) -> int:
     return new
 
 
-def run_careers_discovery(workers: int = 4, conn: sqlite3.Connection | None = None) -> dict:
-    """Search every career site known for the client's companies. Returns counts."""
+def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
+    """Search every career site known for the client's companies, one after the other. Returns counts."""
     cfg = config.load_search_config()
     settings = client_settings(cfg) or {}
     conn = conn or get_connection()
     sites = Sites(conn, build_company_index(client_companies(settings)))
     french = [q for q in cfg.get("queries") or [] if q.get("markets")]
     queries = [q["query"] for q in cfg.get("queries") or [] if q not in french] or [q["query"] for q in french]
+    terms = title_terms(queries, settings.get("title_words"))
+    searches = short_queries(queries)
     known = {r[0] for r in conn.execute("SELECT url FROM jobs UNION SELECT application_url FROM jobs") if r[0]}
-    todo = [s for name, ss in sites.workday.items() for s in ss if sites.usable(s)
-            and not (excludes_agencies(settings) and is_agency(name, settings.get("agencies")))]
-    log.info("Career sites: %d employers x %d searches", len({s['name'] for s in todo}), len(queries))
-    stats = {"sites": len(todo), "found": 0, "new": 0, "bad": 0}
-    if not queries:
+    every = [s for name, ss in sites.workday.items() for s in ss if sites.usable(s)
+             and not (excludes_agencies(settings) and is_agency(name, settings.get("agencies")))]
+    # the same searches done a few hours ago are not repeated: a second run continues the first
+    sign = hashlib.sha1(json.dumps([searches, sorted(terms), client_countries(settings)]).encode()).hexdigest()[:12]
+    todo = [s for s in every if not sites.done(s, sign)]
+    stats = {"sites": len(every), "found": 0, "new": 0, "bad": 0, "left": 0}
+    if not searches:
         return stats
-
-    def one(site: dict) -> list[dict]:
+    log.info("Career sites: %d employers to search%s, about %d minutes", len(todo),
+             f" ({len(every) - len(todo)} done earlier today)" if len(todo) < len(every) else "",
+             max(1, round(len(todo) * (len(searches) + 2) * PACE.gap / 60)))
+    queue, again = [(site, False) for site in todo], []
+    while queue:
+        site, second = queue.pop(0)
         try:
-            return search_employer(sites, site, queries, settings, known)
+            jobs, complete = search_employer(sites, site, searches, terms, settings, known)
+        except SlowDown:
+            again.append(site)
+            if PACE.blocked:
+                break
+            log.warning("%s: refuses for now%s", site["name"], "" if second else ", tried again at the end")
         except Exception:
             log.exception("%s: career site search failed", site["name"])
-            return []
-
-    with ThreadPoolExecutor(max_workers=max(1, min(workers, 4))) as pool:     # each site gets one request at a time
-        for site, jobs in zip(todo, pool.map(one, todo)):
+        else:
             new = store(conn, jobs)
+            known |= {j["url"] for j in jobs}
             stats["found"] += len(jobs)
             stats["new"] += new
-            if jobs:
-                log.info("%s: %d matching postings, %d new", site["name"], len(jobs), new)
-    stats["bad"] = sum(1 for s in todo if not sites.usable(s))
+            if jobs or complete:
+                log.info("%s: %s (%d to go)", site["name"], f"{new} new matching postings" if new else "nothing new",
+                         len(queue) + len(again))
+            if complete:
+                sites.mark(site, sign)
+            sites.save()
+        if not queue and again and not second:
+            queue, again = [(x, True) for x in again], []
+    stats["left"] = len(queue) + len(again)
+    stats["bad"] = sum(1 for s in every if not sites.usable(s))
     sites.save()
     log.info("Career sites done: %d new postings; %d of %d addresses did not work and are left out from now on",
              stats["new"], stats["bad"], stats["sites"])
+    if stats["left"]:
+        log.warning("%d employers refused or were not reached. Run the same command again in an hour or two: "
+                    "it goes on with those and skips the ones already searched.", stats["left"])
     return stats
