@@ -239,8 +239,15 @@ careers.Sites = lambda c, i: real_sites(c, i, seeds=seeds, others=None)
 conn.execute("DELETE FROM jobs")
 conn.commit()
 state_file = folder / "careers_sites.json"
+shared_file = folder.parent / "workday_centres.json"
 
-state_file.unlink()
+
+def forget():
+    state_file.unlink()
+    shared_file.unlink(missing_ok=True)
+
+
+forget()
 got = run(first=1)                                                                  # refused once: waits, loses nothing
 assert (got["new"], got["left"]) == (6, 0), got
 assert hits[1][0] - hits[0][0] >= 60 and hits[1][1] == hits[0][1]
@@ -252,24 +259,28 @@ one.save()
 careers.PACES.clear()
 assert careers.pace_for(one, {"base_url": "https://s1.wd3.myworkdayjobs.com"}).gap == 33.0   # the next run starts at the last speed
 assert careers.pace_for(one, {"base_url": "https://s1.wd5.myworkdayjobs.com"}).gap == 10.0   # each data centre has its own
-state_file.unlink()
+forget()
 
 got = run(hosts=["s0"])                                                             # one site always refuses: the others are searched
 assert got["left"] == 1 and {h for _, h in hits} == {f"s{i}" for i in range(6)}, got
 assert hits[-1][1] == "s0"                                                          # and it is asked again at the end
 assert run()["left"] == 0 and {h for _, h in hits} == {"s0"}                        # the next run asks only that one
 
-state_file.unlink()
+forget()
 got = run(hosts=["*"])                                                              # everything refuses: stop early
 assert got["left"] == 6 and len(hits) == 6, (got, len(hits))
 assert run()["left"] == 6 and not hits                                              # and leave them alone for some hours
+kept = state_file.read_text(encoding="utf-8")
+state_file.unlink()                                                                 # another data folder, the same connection
+assert run()["left"] == 6 and not hits
+state_file.write_text(kept, encoding="utf-8")
 index = build_company_index(client_companies(client_settings()))
 one = careers.Sites(conn, index)
 hits.clear()
 assert careers.find_role(one, "UBS", "Head of Marketing", "Zurich")["status"] == "unknown" and not hits    # boards are asked instead
 
 # one data centre refuses everything: the other one is searched to its end
-state_file.unlink()
+forget()
 conn.execute("DELETE FROM jobs")
 conn.commit()
 seeds.write_text("company,url\n" + "".join(f"{n},https://s{i}.wd{3 if i < 3 else 5}.myworkdayjobs.com/Careers\n"
@@ -282,7 +293,7 @@ assert run()["left"] == 3 and not hits
 # a data centre that lets a request through now and then must not hold up the run
 import threading  # noqa: E402
 
-state_file.unlink()
+forget()
 conn.execute("DELETE FROM jobs")
 conn.commit()
 stuck = threading.Event()
@@ -304,6 +315,37 @@ assert (got["new"], got["left"]) == (3, 3) and careers.PACES["wd5"].closed, got
 saved = json.loads(state_file.read_text(encoding="utf-8"))
 assert list(saved["_rest"]) == ["wd5"], saved["_rest"]
 stuck.set()
+
+# a refusal is no progress: employers that answer once and then refuse do not start the clock again
+import time as real_time  # noqa: E402
+
+forget()
+conn.execute("DELETE FROM jobs")
+conn.commit()
+asked: dict[str, int] = {}
+
+
+def half_open(req, timeout=30):
+    host = req.full_url.split("/")[2].split(".")[0]
+    if ".wd5." in req.full_url:
+        asked[host] = asked.get(host, 0) + 1
+        real_time.sleep(0.3)
+        if asked[host] % 4 != 1:                       # one answer, then three refusals: the employer is given up
+            raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+    return limited_urlopen(req, timeout)
+
+
+for patience, refused in ((0.03, 5), (5, 0.03)):       # nobody done for so long; refused, and searched for so long
+    asked.clear()
+    careers.PACES.clear()
+    careers.PATIENCE_MINUTES, careers.REFUSED_MINUTES = patience, refused
+    workday._urlopen = half_open
+    begun = real_time.monotonic()
+    got = careers.run_careers_discovery(conn=conn)
+    assert got["left"] == 3 and careers.PACES["wd5"].closed and real_time.monotonic() - begun < 4, (got, asked)
+    assert list(json.loads(state_file.read_text(encoding="utf-8"))["_rest"]) == ["wd5"]
+    forget()
+careers.PATIENCE_MINUTES, careers.REFUSED_MINUTES = 10, 20
 
 # an address that finds nothing at all is left out, and said so
 workday._urlopen = lambda req, timeout=30: io.BytesIO(b'{"total": 0, "jobPostings": []}')

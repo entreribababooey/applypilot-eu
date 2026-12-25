@@ -20,6 +20,7 @@ import queue
 import re
 import sqlite3
 import threading
+import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -42,7 +43,8 @@ SITES_CSV = Path(__file__).resolve().parent.parent / "data" / "workday_sites.csv
 OTHERS_CSV = SITES_CSV.with_name("career_sites.csv")
 RETRY_BAD_AFTER_DAYS = 14
 RESULTS_PER_SEARCH = 20
-PATIENCE_MINUTES = 10           # so long without one employer done: the rest is left for another run
+PATIENCE_MINUTES = 10           # a data centre that has not finished one employer for so long is left for another run
+REFUSED_MINUTES = 20            # and one that refuses requests is not searched longer than this in all
 REST_HOURS = 3                  # a Workday data centre that kept refusing is left alone that long
 PAGES_PER_SEARCH = 4            # the next page is read only while titles still fit
 SEARCH_AGAIN_HOURS = 12         # a run that was cut short goes on with the employers it had not reached
@@ -86,6 +88,37 @@ def search_page(url: str | None) -> str | None:
     if re.match(r"^/job/[^/]+/\d+/?$", p.path):                      # SuccessFactors: /job/Basel-Title/123/
         return f"{p.scheme}://{p.netloc}/search/?q={{q}}"
     return None
+
+
+def _shared_path() -> Path:
+    from applypilot.client_setup import CLIENTS_ROOT
+    return CLIENTS_ROOT / "workday_centres.json"
+
+
+def _shared() -> dict:
+    """Speed and rest of the Workday data centres, as noted by the runs of all data folders on this computer."""
+    try:
+        state = json.loads(_shared_path().read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _share(state: dict) -> None:
+    path = _shared_path()
+    if not path.parent.is_dir():
+        return                                       # no clients: there is only one data folder
+    out = _shared()
+    for note in ("_rest", "_pace"):
+        mine = {c: v for c, v in (state.get(note) or {}).items() if isinstance(v, dict)}
+        theirs = out.get(note) or {}
+        out[note] = {**theirs, **{c: v for c, v in mine.items() if v["at"] >= (theirs.get(c) or {}).get("at", "")}}
+    try:
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps(out, indent=1), encoding="utf-8")
+        temp.replace(path)
+    except OSError as e:
+        log.debug("Workday speeds not shared: %s", e)
 
 
 def _key(site: dict) -> str:
@@ -181,9 +214,11 @@ class Sites:
             sign=sign, searched=datetime.now(timezone.utc).isoformat())
 
     def recent(self, note: str, centre: str, hours: float) -> dict:
-        """What was noted about a Workday data centre, unless it is older than that."""
-        s = (self._state.get(note) or {}).get(centre)
-        ok = isinstance(s, dict) and datetime.now(timezone.utc) - datetime.fromisoformat(s["at"]) < timedelta(hours=hours)
+        """What was noted about a Workday data centre, here or in another data folder (the limit is on the
+        connection, not on the client), unless it is older than that."""
+        found = [s for state in (self._state, _shared()) if isinstance(s := (state.get(note) or {}).get(centre), dict)]
+        s = max(found, key=lambda s: s["at"], default=None)
+        ok = s and datetime.now(timezone.utc) - datetime.fromisoformat(s["at"]) < timedelta(hours=hours)
         return s if ok else {}
 
     def resting(self, site: dict) -> bool:
@@ -197,6 +232,7 @@ class Sites:
         old = {k: v for k, v in (self._state.get("_pace") or {}).items() if isinstance(v, dict)}
         self._state["_pace"] = {**old, **{c: {"gap": round(p.gap, 1), "at": now} for c, p in list(PACES.items())}}
         self._state_path.write_text(json.dumps(dict(self._state), indent=1, ensure_ascii=False), encoding="utf-8")
+        _share(self._state)
 
 
 # ── Workday ──────────────────────────────────────────────────────────────────
@@ -656,28 +692,40 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
         finally:
             answers.put((name, len(waiting) + len(again), pace_for(sites, lanes[name][0]).blocked))
 
-    left, running = sum(len(ss) for ss in lanes.values()), len(lanes)
     if lanes:
         log.info("Workday data centres are searched side by side, each at its own speed: %s",
                  ", ".join(f"{n} ({len(ss)})" for n, ss in lanes.items()))
+    start = time.monotonic()
+    to_do = {name: len(ss) for name, ss in lanes.items()}          # the data centres still searched: employers to go
+    last_done = dict.fromkeys(lanes, start)
     for name, waiting in lanes.items():
         threading.Thread(target=lane, args=(name, list(waiting)), daemon=True).start()
-    open_lanes = set(lanes)
-    while running:
-        try:
-            who, jobs, complete = answers.get(timeout=PATIENCE_MINUTES * 60)
-        except queue.Empty:                            # let the scoring begin
-            for name in open_lanes:
-                pace_for(sites, lanes[name][0]).closed = True
-                sites.rest(name)
-            stats["left"] += left
-            log.warning("Workday %s: no employer done in %d minutes, %d are left for a run in %d hours or later",
-                        " and ".join(sorted(open_lanes)), PATIENCE_MINUTES, left, REST_HOURS)
+
+    def time_left(name: str) -> float:
+        """Seconds until a data centre is given up. An employer that refused is no progress: only one that is done counts."""
+        until = last_done[name] + PATIENCE_MINUTES * 60
+        if pace_for(sites, lanes[name][0]).refusals:
+            until = min(until, start + REFUSED_MINUTES * 60)
+        return until - time.monotonic()
+
+    while to_do:
+        for name in [n for n in to_do if time_left(n) <= 0]:       # let the scoring begin
+            pace_for(sites, lanes[name][0]).closed = True
+            sites.rest(name)
+            sites.save()
+            n = to_do.pop(name)
+            stats["left"] += n
+            log.warning("Workday %s takes too long: %d employers there are left for a run in %d hours or later",
+                        name, n, REST_HOURS)
+        if not to_do:
             break
+        try:                                                       # look again now and then: a refusal shortens the time
+            who, jobs, complete = answers.get(timeout=min(30.0, max(0.05, min(map(time_left, to_do)))))
+        except queue.Empty:
+            continue
         if isinstance(who, str):                       # this data centre is through: (name, employers left, refused?)
-            running -= 1
-            open_lanes.discard(who)
-            left -= jobs
+            if to_do.pop(who, None) is None:
+                continue                               # given up before
             stats["left"] += jobs
             if complete and jobs:
                 sites.rest(who)
@@ -685,8 +733,11 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
                 log.warning("Workday %s keeps refusing: %d employers there are left for a run in %d hours or later",
                             who, jobs, REST_HOURS)
             continue
-        left -= complete or not sites.usable(who)
-        finish(who, jobs, complete, left)
+        name = centre(who)
+        if name in to_do and (complete or not sites.usable(who)):
+            to_do[name] -= 1
+            last_done[name] = time.monotonic()
+        finish(who, jobs, complete, sum(to_do.values()))
     stats["sites"] = len(every) + len(others)
     stats["bad"] = sum(1 for s in every + others if not sites.usable(s))
     sites.save()

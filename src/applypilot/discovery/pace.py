@@ -21,6 +21,7 @@ class Pace:
         self.waits = waits                          # after a refusal; then the site is given up for now
         self.gap, self._next = base, 0.0
         self.refused_in_a_row = 0                   # sites given up one after the other
+        self.refusals = 0                           # every "too many requests" of this run
         self.closed = False                         # no more requests: the run goes on without this site
 
     def call(self, fn, *args, **kw):
@@ -37,6 +38,7 @@ class Pace:
             except urllib.error.HTTPError as e:
                 if e.code != 429:
                     raise
+                self.refusals += 1
                 wait = waits.pop(0)
                 asked = str((e.headers or {}).get("Retry-After") or "")
                 asked = int(asked) if asked.isdigit() else 0
