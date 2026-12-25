@@ -1142,7 +1142,11 @@ def my_run(ctx: typer.Context) -> None:
     """Search, read, score, then the Excel list. With arguments: only those `applypilot run` stages."""
     import subprocess
     import sys
+    from applypilot.database import init_db
+    from applypilot.own_search import retry_failed
     env = _client_env(_my_folder())
+    if again := retry_failed(init_db()):
+        console.print(f"上次有 {again} 个职位打分失败，这次重新打分。")
     stages = list(ctx.args) or ["discover", "enrich", "score", "--only", "jobspy,francetravail,workday"]
     code = subprocess.call([sys.executable, "-m", "applypilot.cli", "run", *stages], env=env)
     if not code and not ctx.args:

@@ -230,4 +230,24 @@ got = applypilot("my", "link", LI + "2000005")                                  
 assert [i["company"] for i in ce.export(6, conn=conn, open_page=opened, careers=NONE)["check"]] == []
 got = applypilot("my", "rules", "--min-employees", "1000")                             # again: nothing is paid for twice
 assert "0 个不符合新条件，0 个下次运行时重新打分" in got.stdout, got.stdout
+
+# a run without credit: the postings are not lost, the next run scores them; old failures stay as they are
+from applypilot.own_search import retry_failed  # noqa: E402
+
+
+class NoCredit:
+    def chat(self, messages, **kw):
+        raise RuntimeError("429 credit used up")
+
+
+conn.execute("UPDATE jobs SET fit_score = NULL, score_reasoning = NULL, scored_at = NULL WHERE company = 'Bonne SA'")
+conn.execute("UPDATE jobs SET fit_score = 0, score_reasoning = ' LLM error: x', scored_at = '2026-01-01T00:00:00+00:00' "
+             "WHERE company = 'AXA France'")
+conn.commit()
+scorer.get_client = lambda: NoCredit()
+assert scorer.run_scoring()["errors"] == 1
+assert retry_failed(conn) == 1 and retry_failed(conn) == 0
+scorer.get_client = lambda: FakeModel()
+assert scorer.run_scoring()["scored"] == 1
+assert "Bonne SA" in [i["company"] for i in ce.export(6, conn=conn, open_page=opened, careers=NONE)["ready"]]
 print("own_search ok")

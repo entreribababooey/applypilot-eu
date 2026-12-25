@@ -6,7 +6,7 @@ scoring rules already there stay as they are; none of a client's own criteria (e
 
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import yaml
@@ -139,3 +139,12 @@ def judge_again(conn, min_score: int = 6) -> dict:
                          [(u,) for u in again])
         conn.commit()
     return {"out": before - len(after), "again": len(again)}
+
+
+def retry_failed(conn, days: int = 3) -> int:
+    """Postings the AI could not score lately (no credit left, no connection) are scored in the next run."""
+    since = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    n = conn.execute("UPDATE jobs SET fit_score = NULL, score_reasoning = NULL, scored_at = NULL WHERE fit_score = 0 "
+                     "AND score_reasoning LIKE '%LLM error:%' AND scored_at >= ?", (since,)).rowcount
+    conn.commit()
+    return n
