@@ -32,7 +32,13 @@ if PART == "A":
              "LVMH Moët Hennessy Louis Vuitton": 126, "Air Liquide": 501, "Glencore": 24, "Zurich Airport": None,
              "Zurich Insurance": 202, "Total Energies": 40, "Société Générale CIB": 103, "Progressive Recruitment": None,
              "Nationwide Building Society": None, "Accenture": 204, "Medtronic": 496, "KBC": 505,
-             "Google": 8, "Shell Energy": 22, "Shelley Ltd": None, "Michael Page": None}
+             "Google": 8, "Shell Energy": 22, "Shelley Ltd": None, "Michael Page": None,
+             # the short names that employers use on LinkedIn
+             "Citi": 45, "Citi Logistics": None, "Scotiabank": 290, "TD": 140, "TD Williamson": None, "BMO": 273, "MSD": 225,
+             "Lloyds Bank": 148, "Halifax Regional Water": None, "Sky": 79, "Sky Harbour": None, "Samsung": 26, "Zurich": 202,
+             "Goldman Sachs": 77, "Novo": 333, "Schneider": 348, "Cisco": 268, "TAG Heuer": 126, "JPMorganChase": 19,
+             # one word of a longer name is another company
+             "Archer": None, "Swiss": None, "Capital": None, "Johnson": None, "United": None, "Bank": None, "World": None}
     bad = {c: (m(c), want) for c, want in cases.items() if m(c) != want}
     assert not bad, bad
     assert client.is_recruiter("Michael Page") and client.is_recruiter("Progressive Recruitment")

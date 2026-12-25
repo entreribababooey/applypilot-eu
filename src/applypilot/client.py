@@ -179,13 +179,25 @@ def client_companies(settings: dict | None) -> list:
     return own
 
 
+# First words that are enough to know a company of the built-in list. Most are not: "Archer" is not Archer Daniels
+# Midland, nor "Swiss" Swiss Re or "Capital" Capital One.
+SHORT_NAMES = {
+    "aeroports", "ahold", "airbus", "aker", "akzo", "amazon", "anheuser", "caixa", "coca", "cosco", "costco", "daimler", "dassault",
+    "edeka", "elevance", "exxon", "galp", "goldman", "haier", "hewlett", "huawei", "hyundai", "idemitsu", "ingram", "intesa",
+    "itau", "jardine", "jpmorgan", "lockheed", "lufthansa", "luxshare", "mercedes", "meta", "mitsubishi", "moet", "nestle",
+    "northrop", "novo", "pernod", "procter", "publicis", "publix", "quanta", "rosneft", "sartorius", "schneider", "siemens",
+    "sncf", "suncor", "sumitomo", "tata", "thermo", "toyota", "unibail", "veolia", "verizon", "wolters",
+}
+
+
 def build_company_index(companies: list) -> list[tuple[str, int, str, str]]:
     """[(normalized alias, rank, canonical name, match mode)], longest alias first.
 
     Match modes: "contains" (the default for a client's own list: the name anywhere in the
     posting's company), "prefix" (the posting's company starts with it: built-in single-word
-    names, so "Roche" is not found in "La Roche-Posay"), "exact" (ordinary words such as
-    "Target" or "Orange": only that exact company name)."""
+    names, so "Roche" is not found in "La Roche-Posay"), "name" (built-in names of several words:
+    also their beginning, "Goldman Sachs" for "Goldman Sachs Group"), "exact" (ordinary words such as
+    "Target" or "Orange": only that exact company name). An alias written "=Citi" is always exact."""
     index: list[tuple[str, int, str, str]] = []
     for i, item in enumerate(companies or []):
         if isinstance(item, str):
@@ -202,9 +214,9 @@ def build_company_index(companies: list) -> list[tuple[str, int, str, str]]:
             norm = normalize_company(alias)
             if not norm:
                 continue
-            mode = match
+            mode = "exact" if str(alias).startswith("=") else match
             if mode == "auto":
-                mode = "prefix" if len(norm.split()) == 1 else "contains"
+                mode = "prefix" if len(norm.split()) == 1 else "name"
             index.append((norm, rank, name, mode))
     index.sort(key=lambda t: -len(t[0]))
     return index
@@ -231,7 +243,12 @@ def match_company(company: str | None, index: list) -> tuple[int, str] | None:
             if padded.startswith(f" {alias} ") or a_compact in prefixes:
                 return rank, name
             continue
-        if f" {alias} " in padded or (len(norm) >= 4 and f" {norm} " in f" {alias} "):
+        if f" {alias} " in padded:
+            return rank, name
+        if mode == "name":
+            if alias.startswith(f"{norm} ") and (len(words) > 1 or norm in SHORT_NAMES):
+                return rank, name
+        elif len(norm) >= 4 and f" {norm} " in f" {alias} ":
             return rank, name
         if a_compact in prefixes:
             return rank, name   # "LOREAL Paris" vs "L'Oréal", "Total Energies" vs "TotalEnergies"
