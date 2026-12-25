@@ -125,6 +125,8 @@ def francetravail_departements(cfg: dict) -> list[str] | None | bool:
         if (loc.get("country_indeed") if isinstance(loc, dict) else "france") != "france":
             continue
         in_france = True
+        if isinstance(loc, dict) and loc.get("remote"):
+            continue                            # "France, remote" next to cities is not the whole country
         city = _fold(label.split(",")[0])
         if city in ("france", ""):
             return []                           # a France-wide location: no département filter
@@ -509,13 +511,17 @@ def _company_rank(row, index, settings) -> tuple[int, str]:
 
 
 # Titles never applied to in client mode (before any LLM call). JUNIOR_TITLES apply too when the
-# client's salary floor is at least SENIOR_FLOOR_EUR. Override with client.exclude_titles (regexes).
-INTERNSHIP_TITLES = [
-    r"^stage\b", r"\bstage\s*(de|en|d'|-|–|:|\(|\d)", r"\(stage\)", r"\bstagiaire", r"\bintern\b", r"\binterns\b",
-    r"\binternship", r"\balternan", r"\bapprenti", r"\bapprenticeship", r"\btrainee", r"\bwerkstudent",
-    r"\bworking student", r"\bpraktik", r"\btirocin", r"\bv\.?i\.?e\b", r"\bgraduate (programme|program|scheme)",
-    r"\bwork[- ]study", r"\bcontrat de professionnalisation",
+# client's salary floor is at least SENIOR_FLOOR_EUR. With client.level "junior" the first-job programmes
+# stay in and LEADER_TITLES go out. Override with client.exclude_titles (regexes).
+STUDENT_TITLES = [
+    r"^stage\b", r"\bstage\s*(de|en|d'|-|–|:|\(|\d)", r"\(\s*stage\b", r"\s[-–|/]\s*stage\b", r"\bstagiaire",
+    r"\bintern\b", r"\binterns\b", r"\binternship", r"\balternan", r"\bapprenti", r"\bapprenticeship",
+    r"\bwerkstudent", r"\bworking student", r"\bpraktik", r"\btirocin", r"\bwork[- ]study",
+    r"\bcontrat de professionnalisation",
 ]
+FIRST_JOB_TITLES = [r"\btrainee", r"\bv\.?i\.?e\b", r"\bgraduate (programme|program|scheme)"]
+INTERNSHIP_TITLES = STUDENT_TITLES + FIRST_JOB_TITLES
+LEADER_TITLES = [r"^(?!.*\bassist).*\b(?:director|directeur|directrice|head of|vice[- ]president|vp|chief)\b"]
 JUNIOR_TITLES = [
     r"\bjunior\b", r"\bjr\b", r"\bassistant\b", r"\bassistante\b", r"\bassistant\(e\)", r"\bentry[- ]level",
     r"\bsales development representative", r"\bsdr\b", r"\bbdr\b", r"\bcdd\b.{0,12}\b\d+\s*mois",
@@ -557,6 +563,11 @@ def excludes_agencies(settings: dict) -> bool:
     return bool(settings.get("company_preset")) if value is None else bool(value)
 
 
+def is_junior(settings: dict) -> bool:
+    """client.level "junior": someone looking for a first job (`applypilot my setup`)."""
+    return str(settings.get("level") or "").lower() == "junior"
+
+
 def excluded_title(title: str | None, settings: dict) -> str | None:
     """The pattern a title matches when the client never wants such a role, else None."""
     t = unicodedata.normalize("NFKC", str(title or "")).lower().strip()
@@ -564,7 +575,10 @@ def excluded_title(title: str | None, settings: dict) -> str | None:
         return None
     patterns = settings.get("exclude_titles")
     if patterns is None:
-        patterns = list(INTERNSHIP_TITLES)
+        if is_junior(settings):
+            patterns = STUDENT_TITLES + LEADER_TITLES
+        else:
+            patterns = list(INTERNSHIP_TITLES)
         try:
             if float(settings.get("salary_min") or 0) >= SENIOR_FLOOR_EUR:
                 patterns += JUNIOR_TITLES
@@ -659,7 +673,12 @@ _OWN_YEARS = re.compile(r"\b(?:our|its|their|notre|nos|ses|leurs?|unsere[nr]?|on
 _NOT_ASKED_AFTER = re.compile(
     r"^\W{0,2}(?:s\b)?\W{0,2}(?:old\b|of age\b|r[ée]volus\b|alt\b|ago\b|(?:of |d')?(?:our |its )?(?:history|histoire|heritage|seniority|"
     r"anciennet[ée])\b|(?:of |d')(?:our |its )?(?:tradition|innovation|growth|excellence|success|service)\b|"
-    r"(?:in|with|at|of service (?:in|with|at)) (?:the|our) (?:company|group|business)\b)", re.I)
+    r"(?:in|with|at|of service (?:in|with|at)) (?:the|our) (?:company|group|business)\b|"
+    r"(?:of |d['e] ?)?(?:higher |university )?(?:education|stud(?:y|ies)|[ée]tudes)\b)", re.I)
+# "up to 5 years", "jusqu'à 5 ans", "5 ans maximum": beginners are welcome
+_AT_MOST = re.compile(r"\b(?:up to|at most|no more than|less than|under|max(?:\.|imum)?(?: of)?|jusqu'[àa]|moins de|"
+                      r"maximum de|bis zu|höchstens|weniger als)\s*$", re.I)
+_AT_MOST_AFTER = re.compile(r"^\s*(?:max\b|maximum\b|or less\b|ou moins\b|at most\b)", re.I)
 LONG_CAREER = 20            # nobody asks for that much without saying so ("at least 20 years")
 
 
@@ -667,7 +686,7 @@ def _is_asked(t: str, start: int, end: int, years: int) -> bool:
     """Whether the years at t[start:end] are something the posting asks of the candidate."""
     head = re.split(r"[.!?;\u2022]\s|\n", t[max(0, start - 200):start])[-1]
     tail = re.split(r"[.!?;\u2022](?:\s|$)|\n", t[end:end + 200])[0]
-    if _NOT_ASKED_AFTER.match(tail) or _OWN_YEARS.search(head):
+    if _NOT_ASKED_AFTER.match(tail) or _OWN_YEARS.search(head) or _AT_MOST.search(head) or _AT_MOST_AFTER.match(tail):
         return False
     # the cue may be part of the match itself ("minimum 10 years")
     if _ASKED.search(head + t[start:end]) or _ASKED_AFTER.search(tail):
@@ -775,6 +794,7 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     floor = settings.get("salary_min")
     hard = bool(settings.get("salary_hard_filter", True)) and bool(floor)
     exp_range = experience_range(settings)
+    junior = is_junior(settings)
     try:
         min_staff = int(settings.get("min_employees") or 0)
     except (TypeError, ValueError):
@@ -783,7 +803,7 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
     now = datetime.now(timezone.utc).isoformat()
     rows = conn.execute(
         "SELECT url, title, company, site, strategy, salary, location, country, full_description, description, "
-        "company_employees FROM jobs "
+        "company_employees, fit_score FROM jobs "
         "WHERE apply_status IS NULL AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?)",
         (EXCLUDED_PREFIX + "%",),
     ).fetchall()
@@ -808,7 +828,9 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
                                                   min_staff)):
             reason = size_why
             stats["excluded_size"] += 1
-        elif (exp_why := experience_mismatch(r["full_description"] or r["description"], exp_range)):
+        # a first job: once the AI has read a posting, its view of the years asked for stands
+        elif not (junior and r["fit_score"]) and \
+                (exp_why := experience_mismatch(r["full_description"] or r["description"], exp_range)):
             reason = exp_why
             stats["excluded_experience"] += 1
         elif hard:

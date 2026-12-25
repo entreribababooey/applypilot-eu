@@ -993,17 +993,20 @@ def job_list(min_score: int = typer.Option(6, "--min-score"), recheck: bool = ty
     _bootstrap()
     from rich.markup import escape
     from applypilot.client_export import export
+    from applypilot.client_setup import CLIENTS_ROOT
+    from applypilot.config import APP_DIR
+    own = APP_DIR.parent != CLIENTS_ROOT
     out = export(min_score, recheck, new_only, progress=lambda m: console.print(f"[dim]{escape(m)}[/dim]"))
     if out["file"]:
         fresh = sum(1 for i in out["ready"] if i["new"])
         console.print(f"\n[bold green]{len(out['ready'])} 个职位链接已核实有效[/bold green]（{fresh} 个是新的）")
         for i in out["ready"]:
             console.print(f"  {i['fit_score']}  {i['country']} · {i['company']} · {escape(i['title'][:60])}  [dim]{i['source']}[/dim]")
-        console.print(f"发给客户的文件：{out['file']}", soft_wrap=True)
+        console.print(f"{'你的职位名单' if own else '发给客户的文件'}：{out['file']}", soft_wrap=True)
     else:
-        console.print("\n[yellow]没有可以直接发给客户的职位。[/yellow]")
+        console.print(f"\n[yellow]没有可以直接{'投的' if own else '发给客户的'}职位。[/yellow]")
     if out["check"]:
-        console.print(f"\n[yellow]{len(out['check'])} 个没能自动核实，请你打开看一眼[/yellow]（没有放进客户的文件）")
+        console.print(f"\n[yellow]{len(out['check'])} 个没能自动核实，请你打开看一眼[/yellow]（没有放进{'名单' if own else '客户的文件'}）")
         for i in out["check"]:
             console.print(f"  {i['fit_score']}  {i['company']} · {escape(i['title'][:60])}\n     {escape(i['note'])}\n     {i['link']}",
                           soft_wrap=True)
@@ -1058,6 +1061,109 @@ def client_ui(name: str = typer.Argument(..., help="Client name."),
     folder = _client_folder(name)
     raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", "ui", "--port", str(port)],
                                           env=_client_env(folder)))
+
+
+# ── Your own search, with the steps of a client's ───────────────────────────
+my_app = typer.Typer(help="Your own job search, same steps as for a client: search, free rules, score, checked Excel list.")
+app.add_typer(my_app, name="my")
+
+
+def _my_folder(ready: bool = True) -> Path:
+    from applypilot.client import client_settings
+    from applypilot.client_setup import CLIENTS_ROOT
+    from applypilot.config import APP_DIR
+    problem = None
+    if APP_DIR.parent == CLIENTS_ROOT:
+        problem = f"{APP_DIR} 是客户的文件夹，这个命令只用于你自己的求职。"
+    elif not (APP_DIR / "profile.json").exists():
+        problem = f"{APP_DIR} 里没有你的资料 (profile.json)。"
+    elif ready and not client_settings():
+        problem = "还没有设置。先运行一次：applypilot my setup"
+    if problem:
+        console.print(f"[red]{problem}[/red]", soft_wrap=True)
+        raise typer.Exit(code=1)
+    return APP_DIR
+
+
+@my_app.command("setup")
+def my_setup() -> None:
+    """Once: add the client-style rules to your own searches.yaml (the old file is kept in backups/)."""
+    from applypilot.own_search import OwnSetupError, set_up
+    folder = _my_folder(ready=False)
+    try:
+        got = set_up(folder)
+    except OwnSetupError as e:
+        console.print(f"[red]没有改动：{e}[/red]", soft_wrap=True)
+        raise typer.Exit(code=1)
+    b = got["block"]
+    console.print("[green]设置好了。[/green]" if got["new"] else "已经设置过了，没有改动。")
+    console.print(f"  国家：{', '.join(b.get('countries') or [])} · 城市优先：{', '.join(b.get('locations') or [])}")
+    if b.get("site_searches"):
+        console.print(f"  公司官网上搜：{', '.join(b['site_searches'])}")
+    if b.get("experience_years"):
+        console.print(f"  经验：要求 {b['experience_years'][-1] + 1} 年以上的不看")
+    if b.get("level") == "junior":
+        console.print("  不看：实习、alternance、总监级；保留：VIE、graduate programme")
+    if got["backup"]:
+        console.print(f"  旧设置的备份：{got['backup']}", soft_wrap=True)
+    console.print("下一步：applypilot my run")
+
+
+@my_app.command("run", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def my_run(ctx: typer.Context) -> None:
+    """Search, read, score, then the Excel list. With arguments: only those `applypilot run` stages."""
+    import subprocess
+    import sys
+    env = _client_env(_my_folder())
+    stages = list(ctx.args) or ["discover", "enrich", "score", "--only", "jobspy,francetravail,workday"]
+    code = subprocess.call([sys.executable, "-m", "applypilot.cli", "run", *stages], env=env)
+    if not code and not ctx.args:
+        code = subprocess.call([sys.executable, "-m", "applypilot.cli", "job-list"], env=env)
+    raise typer.Exit(code=code)
+
+
+@my_app.command("jobs")
+def my_jobs(
+    min_score: int = typer.Option(6, "--min-score", help="Lowest fit score to include."),
+    recheck: bool = typer.Option(False, "--recheck", help="Open every link again, also those checked in the last 24 hours."),
+    new_only: bool = typer.Option(False, "--new-only", help="Only postings that were not in an earlier list."),
+) -> None:
+    """Excel list of matching postings with checked links, without a new search."""
+    _my_folder()
+    job_list(min_score, recheck, new_only)
+
+
+@my_app.command("link")
+def my_link(
+    posting: str = typer.Argument(..., help="Link of the posting, as shown in the list."),
+    to: Optional[str] = typer.Option(None, "--to", help="Better link you found, e.g. on the employer's own site."),
+    closed: bool = typer.Option(False, "--closed", help="The posting is closed: leave it out."),
+) -> None:
+    """Record what you saw when you opened a posting by hand (works, or closed), then run `my jobs` again."""
+    from applypilot.client_export import set_link
+    from applypilot.database import init_db
+    _my_folder()
+    try:
+        n = set_link(posting, to, closed, conn=init_db())
+    except ValueError as e:
+        console.print(f"[red]{e}[/red]")
+        raise typer.Exit(code=1)
+    _my_noted(n, "记下了：职位已关闭，不再列出。" if closed else "记下了：链接有效。")
+
+
+@my_app.command("applied")
+def my_applied(posting: str = typer.Argument(..., help="Link of the posting, as shown in the list.")) -> None:
+    """You applied: the posting leaves the list."""
+    from applypilot.client_export import set_applied
+    from applypilot.database import init_db
+    _my_folder()
+    _my_noted(set_applied(posting, conn=init_db()), "记下了：已投，以后的名单不再列出。")
+
+
+def _my_noted(rows: int, text: str) -> None:
+    console.print(f"[green]{text}[/green]" if rows else "[red]找不到这个链接，请从名单里复制完整的链接。[/red]")
+    if not rows:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

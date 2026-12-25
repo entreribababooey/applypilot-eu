@@ -275,7 +275,7 @@ def build_score_prompt(profile: dict | None = None) -> str:
         band = experience_range(client_settings() or {})
     except Exception:
         band = None
-    if band:
+    if band and band[0] > 0:             # from 0 years on, the rule on years of experience says it all
         seniority_rule += (
             f" EXPERIENCE BAND: the candidate targets roles asking about {band[0]}-{band[1]} years of experience. "
             f"A role whose requirement clearly starts above {band[1]} years (\"{band[1] + 2}+ years\"): "

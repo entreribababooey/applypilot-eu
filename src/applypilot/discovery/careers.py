@@ -575,6 +575,9 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
     queries = [q["query"] for q in cfg.get("queries") or [] if q not in french] or [q["query"] for q in french]
     terms = title_terms(queries, settings.get("title_words"))
     searches = short_queries(queries)
+    own = [str(x) for x in settings.get("site_searches") or []]      # what to type and which titles to keep, as
+    if own:                                                          # `applypilot my setup` writes them
+        searches, terms = own, {_fold(x) for x in settings.get("site_titles") or own}
     known = {r[0] for r in conn.execute("SELECT url FROM jobs UNION SELECT application_url FROM jobs") if r[0]}
     def wanted(site: dict) -> bool:
         return sites.usable(site) and not (excludes_agencies(settings) and is_agency(site["name"], settings.get("agencies")))
@@ -586,7 +589,7 @@ def run_careers_discovery(conn: sqlite3.Connection | None = None) -> dict:
     stats = {"sites": 0, "found": 0, "new": 0, "bad": 0, "left": 0}
     if not searches:
         return stats
-    typed = site_searches(searches)
+    typed = searches if own else site_searches(searches)
 
     def finish(site: dict, jobs: list[dict], complete: bool, to_go: int) -> None:
         nonlocal known

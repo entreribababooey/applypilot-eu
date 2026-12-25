@@ -330,14 +330,25 @@ def matching_jobs(conn, min_score: int) -> list[dict]:
                                                           (r["priority_rank"] or 0) % BOARD_ONLY_PENALTY, -r["fit_score"]))
 
 
+def _same_role(a, b, index: list) -> bool:
+    """Same title, employer and city."""
+    return title_key(a["title"]) == title_key(b["title"]) and bool(same_employer(a["company"], b["company"], index)) \
+        and _fold(str(a["location"] or "").split(",")[0]) == _fold(str(b["location"] or "").split(",")[0])
+
+
+def open_roles(conn, min_score: int, index: list) -> list[list[dict]]:
+    """The matching roles, without those already applied to through another copy."""
+    applied = conn.execute("SELECT title, company, location FROM jobs WHERE apply_status = 'applied'").fetchall()
+    return [g for g in group_roles(matching_jobs(conn, min_score), index)
+            if not any(_same_role(a, g[0], index) for a in applied)]
+
+
 def group_roles(jobs: list[dict], index: list) -> list[list[dict]]:
     """Copies of one role (same title, employer and city) together, best rank first."""
     groups: list[list[dict]] = []
     for j in jobs:
-        city = _fold(str(j["location"] or "").split(",")[0])
         for g in groups:
-            if title_key(g[0]["title"]) == title_key(j["title"]) and same_employer(g[0]["company"], j["company"], index) \
-                    and _fold(str(g[0]["location"] or "").split(",")[0]) == city:
+            if _same_role(g[0], j, index):
                 g.append(j)
                 break
         else:
@@ -402,7 +413,7 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
     results: dict[str, dict] = {}
     reread: list[str] = []
     try:
-        groups = group_roles(matching_jobs(conn, min_score), index)
+        groups = open_roles(conn, min_score, index)
         for i, copies in enumerate(groups, 1):
             res = _known(copies, recheck, now)
             if res is None:
@@ -432,7 +443,7 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
 
     out: dict[str, list] = {"ready": [], "check": [], "closed": [], "dropped": []}
     links: set[str] = set()
-    for copies in group_roles(matching_jobs(conn, min_score), index):
+    for copies in open_roles(conn, min_score, index):
         job = copies[0]
         res = results.get(job["url"])
         if res is None:
@@ -532,13 +543,29 @@ def export(min_score: int = 6, recheck: bool = False, new_only: bool = False, co
     return out
 
 
+def _same_posting(conn, posting: str) -> list:
+    """Rows of a posting, found by any link the list may have shown for it."""
+    job_id = re.search(r"(\d{6,})", clean_link(posting).rsplit("/", 1)[-1]) if board_name(posting) == "LinkedIn" else None
+    like = f"%linkedin.com/%{job_id.group(1)}%" if job_id else posting
+    return conn.execute("SELECT url FROM jobs WHERE url = ? OR url LIKE ? OR link_url = ? OR application_url = ?",
+                        (posting, like, posting, posting)).fetchall()
+
+
+def set_applied(posting: str, conn=None) -> int:
+    """You applied yourself: the posting, with its copies, leaves the list."""
+    conn = conn or get_connection()
+    rows = _same_posting(conn, posting)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executemany("UPDATE jobs SET apply_status = 'applied', applied_at = ?, apply_error = NULL WHERE url = ?",
+                     [(now, r["url"]) for r in rows])
+    conn.commit()
+    return len(rows)
+
+
 def set_link(posting: str, link: str | None = None, closed: bool = False, conn=None) -> int:
     """Record what the operator saw by hand: the posting works (optionally at another link), or is closed."""
     conn = conn or get_connection()
-    job_id = re.search(r"(\d{6,})", clean_link(posting).rsplit("/", 1)[-1]) if board_name(posting) == "LinkedIn" else None
-    like = f"%linkedin.com/%{job_id.group(1)}%" if job_id else posting
-    rows = conn.execute("SELECT url FROM jobs WHERE url = ? OR url LIKE ? OR link_url = ? OR application_url = ?",
-                        (posting, like, posting, posting)).fetchall()
+    rows = _same_posting(conn, posting)
     if link and (not link.startswith("http") or is_sign_in_wall(link)):
         raise ValueError("--to must be the web address of the posting itself")
     now = datetime.now(timezone.utc).isoformat()
