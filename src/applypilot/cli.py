@@ -1001,22 +1001,22 @@ def job_list(min_score: int = typer.Option(6, "--min-score"), recheck: bool = ty
         fresh = sum(1 for i in out["ready"] if i["new"])
         console.print(f"\n[bold green]{len(out['ready'])} 个职位链接已核实有效[/bold green]（{fresh} 个是新的）")
         for i in out["ready"]:
-            console.print(f"  {i['fit_score']}  {i['country']} · {i['company']} · {escape(i['title'][:60])}  [dim]{i['source']}[/dim]")
+            console.print(f"  {i['fit_score']}  {i['country']} · {i['company'] or '?'} · {escape(i['title'][:60])}  [dim]{i['source']}[/dim]")
         console.print(f"{'你的职位名单' if own else '发给客户的文件'}：{out['file']}", soft_wrap=True)
     else:
         console.print(f"\n[yellow]没有可以直接{'投的' if own else '发给客户的'}职位。[/yellow]")
     if out["check"]:
         console.print(f"\n[yellow]{len(out['check'])} 个没能自动核实，请你打开看一眼[/yellow]（没有放进{'名单' if own else '客户的文件'}）")
         for i in out["check"]:
-            console.print(f"  {i['fit_score']}  {i['company']} · {escape(i['title'][:60])}\n     {escape(i['note'])}\n     {i['link']}",
+            console.print(f"  {i['fit_score']}  {i['company'] or '?'} · {escape(i['title'][:60])}\n     {escape(i['note'])}\n     {i['link']}",
                           soft_wrap=True)
         console.print(f"清单：{out['check_file']}", soft_wrap=True)
     if out["closed"]:
         console.print(f"\n[dim]{len(out['closed'])} 个已经关闭，去掉了："
-                      + "；".join(f"{i['company']} {escape(i['title'][:40])}" for i in out["closed"]) + "[/dim]")
+                      + "；".join(f"{i['company'] or '?'} {escape(i['title'][:40])}" for i in out["closed"]) + "[/dim]")
     if out["dropped"]:
         console.print(f"\n[dim]{len(out['dropped'])} 个读完完整描述后不再符合要求，去掉了："
-                      + "；".join(f"{i['company']} {escape(i['title'][:40])}" for i in out["dropped"]) + "[/dim]")
+                      + "；".join(f"{i['company'] or '?'} {escape(i['title'][:40])}" for i in out["dropped"]) + "[/dim]")
 
 
 @client_app.command("link")
@@ -1107,6 +1107,34 @@ def my_setup() -> None:
     if got["backup"]:
         console.print(f"  旧设置的备份：{got['backup']}", soft_wrap=True)
     console.print("下一步：applypilot my run")
+
+
+@my_app.command("rules")
+def my_rules(
+    country: str = typer.Option("", "--country", help='Where, e.g. France (the whole country) or "France; Belgium".'),
+    salary: str = typer.Option("", "--salary", help="EUR gross a year, e.g. 42000-55000."),
+    min_employees: Optional[int] = typer.Option(None, "--min-employees", help="Smallest company size, e.g. 1000."),
+) -> None:
+    """Change your own limits; postings already found are judged again. Without options: show them."""
+    from applypilot.client import client_settings
+    from applypilot.database import init_db
+    from applypilot.own_search import OwnSetupError, change_rules, judge_again
+    folder = _my_folder()
+    changing = bool(country or salary or min_employees is not None)
+    try:
+        b = change_rules(folder, country, salary, min_employees) if changing else client_settings()
+    except OwnSetupError as e:
+        console.print(f"[red]没有改动：{e}[/red]", soft_wrap=True)
+        raise typer.Exit(code=1)
+    console.print("[green]改好了，旧设置在 backups 文件夹里。[/green]" if changing else "你现在的条件：")
+    console.print(f"  国家：{', '.join(b.get('countries') or [])}" + ("" if b.get("locations") else "，全国都看"))
+    if b.get("salary_min"):
+        console.print(f"  薪资：{b['salary_min']:,}–{b['salary_max']:,} 欧（写明最高不到 {b['salary_min']:,} 的不看，没写的保留）")
+    if b.get("min_employees"):
+        console.print(f"  公司：{b['min_employees']:,} 人以上，按集团算（查不到人数的单独列出来）")
+    if changing:
+        got = judge_again(init_db())
+        console.print(f"  原来名单上的职位：{got['out']} 个不符合新条件，{got['again']} 个下次运行时重新打分")
 
 
 @my_app.command("run", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})

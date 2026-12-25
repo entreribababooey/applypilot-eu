@@ -25,6 +25,11 @@ log = logging.getLogger(__name__)
 DEFAULT_POSTING_LANGUAGES = ["English", "French"]
 DEFAULT_CONTRACT_TYPES = ["CDI", "CDD", "VIE", "graduate_programme", "interim"]
 LEVEL_FLOOR_MIN_EUR = 70000      # a salary floor from this level on means a senior candidate
+DESCRIPTION_CHARS = 12000        # what the model reads of a posting; the requirements often come last
+
+# Asked for when small employers are not wanted and the job board gives no headcount (client.min_employees)
+EMPLOYEES_LINE = """
+EMPLOYEES: [headcount of the employer, with the whole group it belongs to, as one plain number such as 1500: from the posting, or from your own knowledge when you are sure of the company; otherwise the word unknown. It never changes the score]"""
 
 DEFAULT_CAPS = {
     "language": 3,
@@ -347,7 +352,8 @@ def build_score_prompt(profile: dict | None = None) -> str:
         else:
             location_note = "Evaluate location compatibility using the candidate's profile and resume."
 
-    return SCORE_PROMPT.format(
+    prompt = SCORE_PROMPT + (EMPLOYEES_LINE if _asks_headcount() else "")
+    return prompt.format(
         candidate_summary=candidate_summary,
         experience_fact=experience_fact,
         education=education,
@@ -373,6 +379,14 @@ def build_score_prompt(profile: dict | None = None) -> str:
         cap_senior=caps["over_senior"],
         cap_must_have=caps["unmet_must_have"],
     )
+
+
+def _asks_headcount() -> bool:
+    try:
+        from applypilot.client import asks_size, client_settings
+        return asks_size(client_settings() or {})
+    except Exception:
+        return False
 
 
 def _client_floor():
@@ -417,6 +431,7 @@ def _system_prompt(profile: dict | None = None) -> str:
             "client_floor": _client_floor(),
             "client_in_house": _client_in_house(),
             "client_band": _client_band(),
+            "headcount": _asks_headcount(),
             "personal": {
                 "country": (prof.get("personal") or {}).get("country"),
                 "current_job_title": (prof.get("personal") or {}).get("current_job_title"),
@@ -437,10 +452,11 @@ def _parse_score_response(response: str) -> dict:
         response: Raw LLM response text.
 
     Returns:
-        {"score": int, "keywords": str, "reasoning": str}
+        {"score": int, "keywords": str, "reasoning": str}, and "employees" when it was asked for
     """
     score = 0
     keywords = ""
+    extra = {}
     reasoning = response
 
     for line in response.split("\n"):
@@ -455,8 +471,10 @@ def _parse_score_response(response: str) -> dict:
             keywords = line.replace("KEYWORDS:", "").strip()
         elif line.startswith("REASONING:"):
             reasoning = line.replace("REASONING:", "").strip()
+        elif line.startswith("EMPLOYEES:"):
+            extra["employees"] = line.replace("EMPLOYEES:", "").strip()[:40]
 
-    return {"score": score, "keywords": keywords, "reasoning": reasoning}
+    return {"score": score, "keywords": keywords, "reasoning": reasoning, **extra}
 
 
 def score_job(resume_text: str, job: dict, profile: dict | None = None) -> dict:
@@ -489,9 +507,9 @@ def score_job(resume_text: str, job: dict, profile: dict | None = None) -> dict:
 
     job_text = (
         f"TITLE: {job['title']}\n"
-        f"COMPANY: {job['site']}\n"
+        f"COMPANY: {job.get('company') or job['site']}\n"
         f"LOCATION: {job.get('location', 'N/A')}\n\n"
-        f"DESCRIPTION:\n{(job.get('full_description') or '')[:6000]}"
+        f"DESCRIPTION:\n{(job.get('full_description') or '')[:DESCRIPTION_CHARS]}"
     )
 
     messages = [
@@ -572,6 +590,9 @@ def run_scoring(limit: int = 0, rescore: bool = False) -> dict:
             (result["score"], f"{result['keywords']}\n{result['reasoning']}",
              datetime.now(timezone.utc).isoformat(), result["url"]),
         )
+        if result.get("employees"):                # the job board's own figure wins
+            conn.execute("UPDATE jobs SET company_employees = ? WHERE url = ? AND COALESCE(company_employees, '') = ''",
+                         (result["employees"], result["url"]))
         conn.commit()
 
     try:

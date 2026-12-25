@@ -19,6 +19,7 @@ from applypilot.apply.prompt import is_sign_in_wall
 from applypilot.client import (
     BOARD_ONLY_PENALTY, EXCLUDED_PREFIX, UNLISTED_RANK, _company_rank, _fold, apply_client_filters,
     build_company_index, client_companies, client_countries, client_settings, compute_priority, job_country,
+    asks_size, parse_employees, salary_in_text,
 )
 from applypilot.database import get_connection
 
@@ -322,7 +323,7 @@ def matching_jobs(conn, min_score: int) -> list[dict]:
     rows = conn.execute(
         "SELECT url, title, company, site, strategy, salary, location, country, fit_score, score_reasoning, "
         "full_description, application_url, priority_rank, link_status, link_url, link_note, link_checked_at, "
-        "link_manual, exported_at, discovered_at FROM jobs WHERE fit_score >= ? "
+        "link_manual, exported_at, discovered_at, company_employees FROM jobs WHERE fit_score >= ? "
         "AND (score_reasoning IS NULL OR score_reasoning NOT LIKE ?) AND COALESCE(apply_status, '') != 'applied'",
         (min_score, EXCLUDED_PREFIX + "%")).fetchall()
     # The client can use his own LinkedIn account: no penalty for postings that are only there
@@ -330,25 +331,25 @@ def matching_jobs(conn, min_score: int) -> list[dict]:
                                                           (r["priority_rank"] or 0) % BOARD_ONLY_PENALTY, -r["fit_score"]))
 
 
-def _same_role(a, b, index: list) -> bool:
+def _same_role(a, b, index: list, any_city: bool = False) -> bool:
     """Same title, employer and city."""
     return title_key(a["title"]) == title_key(b["title"]) and bool(same_employer(a["company"], b["company"], index)) \
-        and _fold(str(a["location"] or "").split(",")[0]) == _fold(str(b["location"] or "").split(",")[0])
+        and (any_city or _fold(str(a["location"] or "").split(",")[0]) == _fold(str(b["location"] or "").split(",")[0]))
 
 
-def open_roles(conn, min_score: int, index: list) -> list[list[dict]]:
+def open_roles(conn, min_score: int, index: list, any_city: bool = False) -> list[list[dict]]:
     """The matching roles, without those already applied to through another copy."""
     applied = conn.execute("SELECT title, company, location FROM jobs WHERE apply_status = 'applied'").fetchall()
-    return [g for g in group_roles(matching_jobs(conn, min_score), index)
-            if not any(_same_role(a, g[0], index) for a in applied)]
+    return [g for g in group_roles(matching_jobs(conn, min_score), index, any_city)
+            if not any(_same_role(a, g[0], index, any_city) for a in applied)]
 
 
-def group_roles(jobs: list[dict], index: list) -> list[list[dict]]:
-    """Copies of one role (same title, employer and city) together, best rank first."""
+def group_roles(jobs: list[dict], index: list, any_city: bool = False) -> list[list[dict]]:
+    """Copies of one role (same title, employer and, unless `any_city`, the same city) together, best rank first."""
     groups: list[list[dict]] = []
     for j in jobs:
         for g in groups:
-            if _same_role(g[0], j, index):
+            if _same_role(g[0], j, index, any_city):
                 g.append(j)
                 break
         else:
@@ -396,6 +397,9 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
     conn = conn or get_connection()
     settings = client_settings() or {}
     index = build_company_index(client_companies(settings))
+    # A search of your own over a whole country: one role offered in four cities is one line
+    any_city = not settings.get("companies_only", True) and not settings.get("locations")
+    sized = asks_size(settings)
     now = datetime.now(timezone.utc)
     apply_client_filters(conn)
     compute_priority(conn)
@@ -413,7 +417,7 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
     results: dict[str, dict] = {}
     reread: list[str] = []
     try:
-        groups = open_roles(conn, min_score, index)
+        groups = open_roles(conn, min_score, index, any_city)
         for i, copies in enumerate(groups, 1):
             res = _known(copies, recheck, now)
             if res is None:
@@ -443,13 +447,15 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
 
     out: dict[str, list] = {"ready": [], "check": [], "closed": [], "dropped": []}
     links: set[str] = set()
-    for copies in open_roles(conn, min_score, index):
+    for copies in open_roles(conn, min_score, index, any_city):
         job = copies[0]
         res = results.get(job["url"])
         if res is None:
             continue
         rank, _ = _company_rank(job, index, settings)
         item = {**job, "country": job_country(job) or "", "rank": rank, "link": res["link"], "note": res["note"],
+                "location": " / ".join(dict.fromkeys(c["location"] for c in copies if c["location"])) or job["location"],
+                "salary": job["salary"] or (salary_in_text(job["full_description"]) if settings.get("salary_in_text") else None),
                 "source": board_name(res["link"]) or "公司官网", "urls": [c["url"] for c in copies],
                 "new": not any(c["exported_at"] for c in copies)}
         if res["status"] == "live" and res["link"] in links:
@@ -457,6 +463,10 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
         links.add(res["link"])
         if res["status"] == "live" and not item["country"] and client_countries(settings) and not res.get("manual"):
             out["check"].append({**item, "note": "链接有效，但看不出在哪个国家，请看一眼"})
+            continue
+        if res["status"] == "live" and sized and rank >= UNLISTED_RANK and not res.get("manual") \
+                and not any(parse_employees(c["company_employees"]) for c in copies):
+            out["check"].append({**item, "note": f"链接有效，但查不到公司有多少人（要 {int(settings['min_employees']):,} 人以上）"})
             continue
         out[{"live": "ready", "closed": "closed"}.get(res["status"], "check")].append(item)
     for u in reread:                              # full text read, but scoring again did not work
@@ -472,6 +482,8 @@ def build_list(min_score: int = 6, recheck: bool = False, conn=None, open_page=N
 
 
 def _rank_label(item: dict, settings: dict) -> object:
+    if asks_size(settings) and item.get("company_employees"):
+        return item["company_employees"]
     if item["rank"] <= 500:
         return item["rank"]
     if settings.get("company_preset") and item["rank"] < UNLISTED_RANK:
@@ -484,7 +496,7 @@ def write_xlsx(path: Path, items: list[dict], settings: dict, check: bool = Fals
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    cols = [("国家", 14), ("公司", 24), ("500强排名", 12), ("职位", 46), ("地点", 26), ("薪资", 24), ("匹配度 (1-10)", 13),
+    cols = [("国家", 14), ("公司", 24), ("公司人数 / 500强排名" if asks_size(settings) else "500强排名", 12), ("职位", 46), ("地点", 26), ("薪资", 24), ("匹配度 (1-10)", 13),
             ("投递链接", 60), ("链接来源", 14)]
     cols += [("需要确认的原因", 60)] if check else [("匹配的经验和技能", 60), ("链接核实日期", 14), ("本次新增", 10)]
     wb = Workbook()

@@ -164,4 +164,70 @@ got = applypilot("my", "link", LI + "1000002", "--closed")
 assert got.returncode == 0 and "已关闭" in got.stdout, (got.stdout, got.stderr)
 got = ce.export(6, conn=conn, open_page=opened, careers=NONE)
 assert [i["company"] for i in got["ready"]] == ["Autre SA"], got["ready"]
+
+# ── my own limits: the whole country, pay, company size ──
+from applypilot.client import client_settings as now_set, salary_in_text  # noqa: E402
+from applypilot.scoring import scorer  # noqa: E402
+
+for t, pay in (("Entre 2100 et 2300€ brut/mois sur 13 mois", "2100 et 2300€ par mois"), ("Salaire : 35-40K€", "35-40K€"),
+               ("Rémunération : 42 000 € à 50 000 € brut annuel sur 12 mois", "42 000 € à 50 000 €"),
+               ("un budget de 10 000 à 20 000 €", None), ("à partir de 2600€ brut", None), ("35 à 40 h, salaire motivant", None)):
+    assert salary_in_text(t) == pay, (t, salary_in_text(t))
+for bad in (["--country", "Lyon"], ["--salary", "beaucoup"]):
+    got = applypilot("my", "rules", *bad)
+    assert got.returncode == 1 and "没有改动" in got.stdout, (got.stdout, got.stderr)
+
+conn.execute("DELETE FROM jobs")
+PAY = LONG + "Rémunération : de {} brut par mois."
+add(LI + "2000001", "Chargé CRM", "Petite SA", fit=8, desc=PAY.format("2 200 € à 3 000 €"))        # 39,000 at most
+add(LI + "2000002", "Chef de projet CRM", "Bonne SA", fit=8, desc=PAY.format("3 000 € à 3 300 €"))  # 42,900 with a 13th month
+add(LI + "2000003", "Consultant CRM", "Mini SA", fit=9)
+add(LI + "2000004", "Consultant CRM", "AXA France", fit=7)                             # on the built-in list: large
+add(LI + "2000005", "Responsable emailing", "Mystère SA", fit=8)
+for n, city in enumerate(("Paris", "Lyon", "Nantes")):
+    add(LI + f"200001{n}", "Marketing Operations", "Grande SA", location=f"{city}, France", fit=8)
+conn.execute("UPDATE jobs SET company_employees = '51 to 200' WHERE company IN ('Mini SA', 'AXA France')")
+conn.commit()
+got = applypilot("my", "rules", "--country", "France", "--salary", "42k-55k", "--min-employees", "1000")
+assert got.returncode == 0 and "42,000–55,000" in got.stdout and "1,000 人以上" in got.stdout, (got.stdout, got.stderr)
+assert "2 个不符合新条件，5 个下次运行时重新打分" in got.stdout, got.stdout
+s = now_set()
+cfg = yaml.safe_load((folder / "searches.yaml").read_text(encoding="utf-8"))
+assert [(p["location"], bool(p.get("whole_country"))) for p in cfg["locations"]] == [
+    ("France", True), ("Paris, France", False), ("Lyon, France", False)], cfg["locations"]
+assert (s["countries"], s["locations"], s["salary_min"], s["salary_max"], s["min_employees"], s["level"]) == (
+    ["France"], [], 42000, 55000, 1000, "junior"), s
+assert francetravail_departements(cfg) == []                                          # now the whole of France
+profile = json.loads((folder / "profile.json").read_text(encoding="utf-8"))
+assert "equally good" in profile["scoring"]["location_note"] and profile["compensation"]["salary_range_max"] == "55000"
+
+# the AI is told the employer's name, reads the end of a long posting, and gives the headcount with the score
+asked = []
+SIZES = {"Bonne SA": "4000", "Grande SA": "12000", "Mystère SA": "unknown"}
+
+
+class FakeModel:
+    def chat(self, messages, **kw):
+        asked.append(messages)
+        name = messages[1]["content"].split("COMPANY: ")[1].splitlines()[0]
+        return f"SCORE: 8\nKEYWORDS: CRM\nREASONING: Good match.\nEMPLOYEES: {SIZES[name]}"
+
+
+conn.execute("UPDATE jobs SET full_description = full_description || ? || 'LAST LINE' WHERE company = 'Bonne SA'", (LONG * 4,))
+conn.commit()
+(folder / "resume.txt").write_text("Jeanne Martin", encoding="utf-8")
+scorer.get_client = lambda: FakeModel()
+assert scorer.run_scoring()["scored"] == 5
+assert "EMPLOYEES:" in asked[0][0]["content"] and any("LAST LINE" in m[1]["content"] for m in asked)
+got = ce.export(6, conn=conn, open_page=opened, careers=NONE)
+ready = {i["company"]: i for i in got["ready"]}
+assert set(ready) == {"Bonne SA", "Grande SA", "AXA France"} and ready["Bonne SA"]["salary"] == "3 000 € à 3 300 € par mois", got
+assert ready["Grande SA"]["location"] == "Paris, France / Lyon, France / Nantes, France"
+assert [(i["company"], "多少人" in i["note"]) for i in got["check"]] == [("Mystère SA", True)], got["check"]
+sheet = openpyxl.load_workbook(got["file"]).active
+assert "12000" in [sheet.cell(r, 3).value for r in range(2, 5)] and "公司人数" in sheet.cell(1, 3).value
+got = applypilot("my", "link", LI + "2000005")                                        # seen by hand: it is large enough
+assert [i["company"] for i in ce.export(6, conn=conn, open_page=opened, careers=NONE)["check"]] == []
+got = applypilot("my", "rules", "--min-employees", "1000")                             # again: nothing is paid for twice
+assert "0 个不符合新条件，0 个下次运行时重新打分" in got.stdout, got.stdout
 print("own_search ok")

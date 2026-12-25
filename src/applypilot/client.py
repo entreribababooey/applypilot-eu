@@ -479,6 +479,44 @@ def parse_salary(text: str | None, fx: dict | None = None) -> tuple[float, float
     return lo * factor * rate, hi * factor * rate
 
 
+_AMOUNT = r"(?:\d{1,3}(?:[\u00a0\u202f .,]\d{3})+|\d{4,6}|\d{2,3}(?=\s*(?:k|-|–|/|à|a|et|to|and)))(?:,\d{1,2})?\s*(?:k\s*(?:€|eur\w*)?|€|eur\w*)?"
+_SALARY_RANGE = re.compile(rf"(?<![\d.,])({_AMOUNT}\s*(?:brut\w*\s*)?(?:-|–|/|à|a|et|to|and)\s*{_AMOUNT})([^\n.;]{{0,40}})", re.I)
+_PAY_WORDS = re.compile(r"salai|r[ée]mun[ée]r|\bbrut|salary|package|annuel|par mois|/\s*mois|par an\b|/\s*an\b|per year", re.I)
+
+
+def salary_in_text(text: str | None) -> str | None:
+    """A pay range written in the posting ("de 2 200 € à 3 000 € brut par mois"), None when there is none."""
+    t = str(text or "")
+    for m in _SALARY_RANGE.finditer(t):
+        found = " ".join(m.group(1).split())
+        if re.search(r"k|€|eur", found, re.I) and _PAY_WORDS.search(t[max(0, m.start() - 60):m.end()]):
+            parsed = parse_salary(found)              # small amounts without a unit count as a monthly wage
+            if parsed and 12000 <= parsed[1] <= 400000:
+                return found + (" par mois" if re.search(r"mois|month", m.group(2), re.I) and "k" not in found.lower()
+                                and parsed[1] < 120000 and _monthly_size(found) else "")
+    return None
+
+
+def _monthly_size(found: str) -> bool:
+    """Amounts that can only be a wage per month (below 10,000)."""
+    yearly = parse_salary(found + " par an")
+    return bool(yearly) and yearly[1] < 10000
+
+
+def _posted_top(row, settings: dict) -> tuple[str, float] | None:
+    """(posted salary, its upper end in EUR a year). client.salary_in_text also reads the description, and then
+    counts a monthly wage thirteen times: a 13th month is common in France and often not mentioned."""
+    posted = row["salary"]
+    in_text = settings.get("salary_in_text")
+    if not posted and in_text:
+        posted = salary_in_text(row["full_description"] or row["description"])
+    parsed = parse_salary(posted, settings.get("fx"))
+    if not parsed:
+        return None
+    monthly = in_text and re.search(r"month|mois|mensuel|/mo\b", str(posted), re.I)
+    return posted, parsed[1] * (13 / 12 if monthly else 1)
+
+
 # ── filters and priority ─────────────────────────────────────────────────────
 
 def _location_index(location: str | None, locations: list[str]) -> int:
@@ -643,6 +681,11 @@ def company_sizes(settings: dict) -> dict[str, int]:
             if size:
                 out[item["name"]] = size[1] if size[1] is not None else size[0]
     return out
+
+
+def asks_size(settings: dict) -> bool:
+    """A minimum company size without a list of employers: the size of each one has to be shown."""
+    return bool(settings.get("min_employees")) and not settings.get("companies_only", True)
 
 
 def too_small(row, matched_name: str | None, sizes: dict, minimum: int) -> str | None:
@@ -841,8 +884,9 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
         elif companies_only and _company_rank(r, index, settings)[0] >= UNLISTED_RANK:
             reason = f"company not on the client's list ({company or 'unknown company'})"
             stats["excluded_company"] += 1
-        elif min_staff and (size_why := too_small(r, (match_company(company, index) or (0, None))[1], sizes,
-                                                  min_staff)):
+        # without a list of employers the whole group counts, and those of the built-in list are all large
+        elif min_staff and not (asks_size(settings) and match_company(company, index)) and \
+                (size_why := too_small(r, (match_company(company, index) or (0, None))[1], sizes, min_staff)):
             reason = size_why
             stats["excluded_size"] += 1
         # a first job: once the AI has read a posting, its view of the years asked for stands
@@ -851,9 +895,9 @@ def apply_client_filters(conn=None, cfg: dict | None = None) -> dict:
             reason = exp_why
             stats["excluded_experience"] += 1
         elif hard:
-            parsed = parse_salary(r["salary"], settings.get("fx"))
-            if parsed and parsed[1] < float(floor):
-                reason = (f"posted salary {r['salary']} (about {int(parsed[1]):,} EUR) is below the client's "
+            posted = _posted_top(r, settings)
+            if posted and posted[1] < float(floor):
+                reason = (f"posted salary {posted[0]} (about {int(posted[1]):,} EUR) is below the client's "
                           f"minimum {int(float(floor)):,} EUR")
                 stats["excluded_salary"] += 1
         if reason:
