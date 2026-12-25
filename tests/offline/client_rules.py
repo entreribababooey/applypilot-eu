@@ -69,6 +69,43 @@ assert json.loads((folder / "profile.json").read_text(encoding="utf-8")) == {
     "personal": {"full_name": "Jeanne Martin"}, "experience": {"years_of_experience_total": "13"}}
 assert applypilot("client", "set", "jeanne-martin", "years_total", "many").returncode == 1
 
+# The same value once more: the excluded postings are judged again, what the AI scored is left alone
+conn.execute("UPDATE jobs SET fit_score = 3, score_reasoning = 'crm\nAsks for 10-12 years.' WHERE url = 'marked'")
+conn.execute("UPDATE jobs SET full_description = ? WHERE url = 'fifteen'",
+             ("With over 25 years of experience in banking, we lead. You bring 8+ years of experience in marketing.",))
+conn.commit()
+got = applypilot("client", "set", "jeanne-martin", "experience_years", "7-13")
+assert "1 postings are no longer excluded, 0 more are to be scored again" in got.stdout, (got.stdout, got.stderr)
+assert state()["marked"][0] == 3 and state()["fifteen"][0] is None, state()
+
+# Only what the posting asks for counts, not what the employer says about itself
+from applypilot.client import experience_required  # noqa: E402
+
+for text, want in [
+    ("With over 30 years of experience in coffee, we lead. Requirements: 10+ years of experience in marketing", (10, None)),
+    ("For more than 25 years in Switzerland, our teams have built brands.", None),
+    ("Over the past 15 years, the company has grown in Europe.", None),
+    ("With over 15 years of experience in coffee, we lead the market", None),
+    ("Roche is a pioneer with 15 years of experience in oncology.", None),
+    ("Join us: you will benefit from our 30 years of experience in retail", None),
+    ("Fort de 25 ans d'expérience, notre groupe est un leader mondial.", None),
+    ("You must be at least 18 years old and have a background in sales", None),
+    ("Employees receive a sabbatical after 15 years in the company", None),
+    ("We are proud of our 20 years of innovation. You bring 8+ years of experience in marketing.", (8, None)),
+    ("15+ years of experience in marketing", (15, None)),
+    ("- 15+ years growth marketing experience\n- fluent English", (15, None)),
+    ("We are looking for a leader with 15+ years of experience in marketing", (15, None)),
+    ("Your experience: 15+ years in marketing", (15, None)),
+    ("Minimum of 20 years of experience in marketing", (20, None)),
+    ("Vous justifiez de 15 ans d’expérience en marketing", (15, None)),
+    ("Mindestens 15 Jahre Erfahrung im Marketing", (15, None)),
+    ("5+ years of experience in marketing, 2 years in our industry", (5, None)),
+    ("between 10 and 15 years of experience", (10, 15)),
+    ("entre 10 et 15 ans d'expérience", (10, 15)),
+    ("3-5 years of experience in CRM", (3, 5)),
+]:
+    assert experience_required(text) == want, (text, experience_required(text))
+
 from applypilot.scoring.scorer import build_score_prompt  # noqa: E402
 
 prompt = build_score_prompt()

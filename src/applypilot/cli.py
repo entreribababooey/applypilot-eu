@@ -902,11 +902,13 @@ def client_set(name: str = typer.Argument(..., help="Client name."),
                value: str = typer.Argument(..., help='Value, e.g. false, "7-8", 95000.')) -> None:
     """Change one client option in its searches.yaml, e.g. `applypilot client set jean accept_recruiters false`.
     `years_total 13` writes the client's own years of experience in his profile. Postings excluded under the old
-    rules are judged again; those that now pass wait for the next `client run NAME score`."""
+    rules are judged again; those that now pass wait for the next `client run NAME score`. The same value once more
+    only judges the excluded postings again: nothing the AI has scored is scored twice."""
     import subprocess
     import sys
-    from applypilot.client_setup import ClientSetupError, set_client_option, set_client_years
+    from applypilot.client_setup import ClientSetupError, experience_settings, set_client_option, set_client_years
     folder = _client_folder(name)
+    before = experience_settings(folder)
     try:
         if key == "years_total":
             console.print(f"{key} = {set_client_years(folder, int(value))}")
@@ -916,7 +918,7 @@ def client_set(name: str = typer.Argument(..., help="Client name."),
         console.print(f"[red]{e}[/red]")
         raise typer.Exit(code=1)
     if (folder / "applypilot.db").exists():
-        args = ["client-recheck"] + ["--experience"] * (key in ("experience_years", "years_total"))
+        args = ["client-recheck"] + ["--experience"] * (experience_settings(folder) != before)
         raise typer.Exit(code=subprocess.call([sys.executable, "-m", "applypilot.cli", *args], env=_client_env(folder)))
 
 

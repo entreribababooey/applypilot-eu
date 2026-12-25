@@ -641,26 +641,62 @@ _PLUS = re.compile(r"(?:(?:minimum|min\.?|at least|au moins|mindestens|almeno|ov
                    r"(?<![\d.,])(\d{1,2})\s*(\+|plus)?\s*" + _YEARS, re.I)
 
 
+# "between 10 and 15 years" is a range as well
+_BETWEEN = re.compile(r"\b(?:between|entre|zwischen)\s+(\d{1,2})\s*(?:and|et|und)\s*(\d{1,2})\s*" + _YEARS, re.I)
+
+# Years that are no requirement: the employer about itself ("with over 30 years of experience, we ..."), an age,
+# a length of service. A posting kept by mistake is still read by the AI; one excluded by mistake is lost.
+_ASKED = re.compile(r"\b(?:you|your|you'll|candidates?|applicants?|profile|minimum|min|at least|requires?|required|requirements?|must|"
+                    r"need(?:s|ed)?|seek(?:ing)?|looking for|someone|ideally|proven|demonstrated|qualifications?|"
+                    r"vous|votre|vos|candidate?s?|profil|au moins|justifie[zr]?|exige[es]*|requis[es]*|recherch\w*|"
+                    r"sie|ihre?|mindestens|bewerber\w*|minimaal|je|jij|jouw)\b", re.I)
+_ASKED_AFTER = re.compile(r"\b(?:required|preferred|requis|exig[ée]\w*|erforderlich|is a must)\b", re.I)
+_EMPLOYER = re.compile(r"\b(?:we|we're|we've|our|us|company|group|firm|founded|established|past|last|since|"
+                       r"nous|notre|nos|groupe|entreprise|fond[ée]e?|depuis|derni[eè]res|wir|unsere?r?|unternehmen|seit|"
+                       r"wij|ons|onze|sinds)\b|\bis (?:a|an|the|one of)\b|\best (?:un|une|le|la|l')", re.I)
+_EMPLOYER_AFTER = re.compile(r"\b(?:we|nous|notre (?:groupe|entreprise)|wir|wij)\b|\bis (?:a|an|the|one of)\b", re.I)
+_OWN_YEARS = re.compile(r"\b(?:our|its|their|notre|nos|ses|leurs?|unsere[nr]?|onze)\s+(?:(?:over|more than|nearly|almost|plus de|über)\s+)?$", re.I)
+_NOT_ASKED_AFTER = re.compile(
+    r"^\W{0,2}(?:s\b)?\W{0,2}(?:old\b|of age\b|r[ée]volus\b|alt\b|ago\b|(?:of |d')?(?:our |its )?(?:history|histoire|heritage|seniority|"
+    r"anciennet[ée])\b|(?:of |d')(?:our |its )?(?:tradition|innovation|growth|excellence|success|service)\b|"
+    r"(?:in|with|at|of service (?:in|with|at)) (?:the|our) (?:company|group|business)\b)", re.I)
+LONG_CAREER = 20            # nobody asks for that much without saying so ("at least 20 years")
+
+
+def _is_asked(t: str, start: int, end: int, years: int) -> bool:
+    """Whether the years at t[start:end] are something the posting asks of the candidate."""
+    head = re.split(r"[.!?;\u2022]\s|\n", t[max(0, start - 200):start])[-1]
+    tail = re.split(r"[.!?;\u2022](?:\s|$)|\n", t[end:end + 200])[0]
+    if _NOT_ASKED_AFTER.match(tail) or _OWN_YEARS.search(head):
+        return False
+    # the cue may be part of the match itself ("minimum 10 years")
+    if _ASKED.search(head + t[start:end]) or _ASKED_AFTER.search(tail):
+        return True
+    return years < LONG_CAREER and not _EMPLOYER.search(head) and not _EMPLOYER_AFTER.search(tail)
+
+
 def experience_required(text: str | None) -> tuple[int, int | None] | None:
     """(min, max) years of experience a posting asks for (max None = "X+ years"); None if not stated.
-    The most demanding mention wins ("8+ years in marketing, 3+ years managing a team" -> (8, None))."""
+    The most demanding mention wins ("8+ years in marketing, 3+ years managing a team" -> (8, None)).
+    What the employer says about itself ("over 30 years of experience in coffee") does not count."""
     if not text:
         return None
-    t = unicodedata.normalize("NFKC", str(text))
+    t = unicodedata.normalize("NFKC", str(text)).replace("\u2019", "'")
     found: list[tuple[int, int | None]] = []
-    for m in _RANGE.finditer(t):
+    ranges = [*_BETWEEN.finditer(t), *_RANGE.finditer(t)]
+    for m in ranges:
         tail = t[m.end():m.end() + 80].lower()
         head = t[max(0, m.start() - 60):m.start()].lower()
         lo, hi = int(m.group(1)), int(m.group(2))
-        if lo <= hi <= 30 and (re.search(_EXP, tail) or re.search(_EXP, head)):
+        if lo <= hi <= 30 and (re.search(_EXP, tail) or re.search(_EXP, head)) and _is_asked(t, m.start(), m.end(), lo):
             found.append((lo, hi))
     for m in _PLUS.finditer(t):
-        if any(r.start() <= m.start() < r.end() for r in _RANGE.finditer(t)):
+        if any(r.start() <= m.start() < r.end() for r in ranges):
             continue
         tail = t[m.end():m.end() + 80].lower()
         head = t[max(0, m.start() - 60):m.start()].lower()
         n = int(m.group(1))
-        if 1 <= n <= 30 and (re.search(_EXP, tail) or re.search(_EXP, head)):
+        if 1 <= n <= 30 and (re.search(_EXP, tail) or re.search(_EXP, head)) and _is_asked(t, m.start(), m.end(), n):
             found.append((n, None))
     if not found:
         return None

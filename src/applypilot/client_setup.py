@@ -433,6 +433,19 @@ def set_client_option(folder: Path, key: str, value) -> dict:
     return cfg["client"]
 
 
+def experience_settings(folder: Path) -> tuple:
+    """What the client's files say about experience: (range asked of postings, his own years)."""
+    import yaml
+    from applypilot.client import experience_range
+    cfg = yaml.safe_load((Path(folder) / "searches.yaml").read_text(encoding="utf-8")) or {}
+    try:
+        profile = json.loads((Path(folder) / "profile.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        profile = {}
+    return (experience_range(cfg.get("client") or {}),
+            str((profile.get("experience") or {}).get("years_of_experience_total") or ""))
+
+
 def set_client_years(folder: Path, years: int) -> int:
     """The client's total years of experience, in his profile.json (the AI compares postings with it)."""
     path = Path(folder) / "profile.json"
